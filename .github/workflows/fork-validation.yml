@@ -1,0 +1,47 @@
+name: Fork validation
+run-name: clippy 2e1abb0b861066976f106f5d3bcd142b24954293
+
+on:
+  push:
+    branches: ["fork-validation/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-validation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'greglum/lance'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: 2e1abb0b861066976f106f5d3bcd142b24954293
+          persist-credentials: false
+      - name: Confirm the tested commit
+        run: test "$(git rev-parse HEAD)" = "2e1abb0b861066976f106f5d3bcd142b24954293"
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h .
+      - name: Validate
+        shell: bash
+        run: |
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler libssl-dev
+          export CARGO_BUILD_JOBS=2
+          ALL_FEATURES=$(cargo metadata --format-version=1 --no-deps --locked | jq -r '.packages[] | .features | keys | .[]' | sort -u | paste -sd, -)
+          test -n "$ALL_FEATURES"
+          cargo clippy --profile ci --locked --features "$ALL_FEATURES" --all-targets -- -D warnings
+          cargo clippy --profile ci --locked --workspace --features "$ALL_FEATURES" --test arrow_ordering -- -D warnings
+      - name: Report disk space
+        if: always()
+        run: df -h .
