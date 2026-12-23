@@ -4561,8 +4561,8 @@ mod tests {
     use lance_namespace::error::NamespaceError;
     use lance_namespace::models::{
         CreateNamespaceRequest, CreateTableRequest, DeclareTableRequest, DeregisterTableRequest,
-        DescribeTableRequest, DropTableRequest, ListTablesRequest, RegisterTableRequest,
-        TableExistsRequest,
+        DescribeTableRequest, DropNamespaceRequest, DropTableRequest, ListTablesRequest,
+        RegisterTableRequest, TableExistsRequest,
     };
     use lance_table::feature_flags::FLAG_UNKNOWN;
     use lance_table::format::{
@@ -4575,6 +4575,7 @@ mod tests {
     use rstest::rstest;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     use tokio::sync::oneshot;
     use tokio::time::timeout;
@@ -6228,6 +6229,210 @@ mod tests {
                 .manifest_commit_landed(&dataset, version + 100, &our_files)
                 .await
         );
+    }
+
+    /// What storage does with the next manifest commit before its reply is lost.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum LostReply {
+        /// The commit landed and can be read back.
+        Landed,
+        /// The commit landed but reading it back fails too.
+        LandedUnreadable,
+        /// The PUT is still running when the client gives up on it.
+        InFlight,
+    }
+
+    type InFlightCommit = (
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<std::result::Result<ManifestLocation, CommitError>>,
+    );
+
+    #[derive(Debug, Default)]
+    struct LostReplyCommitHandler {
+        next_commit: std::sync::Mutex<Option<LostReply>>,
+        is_readback_down: AtomicBool,
+        in_flight: std::sync::Mutex<Option<InFlightCommit>>,
+    }
+
+    impl LostReplyCommitHandler {
+        /// Let storage recover: reads work again and an in-flight PUT completes.
+        async fn recover(&self) {
+            self.is_readback_down.store(false, Ordering::SeqCst);
+            let in_flight = self.in_flight.lock().unwrap().take();
+            if let Some((release, commit)) = in_flight {
+                release.send(()).unwrap();
+                commit.await.unwrap().unwrap();
+            }
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl CommitHandler for LostReplyCommitHandler {
+        async fn resolve_version_location(
+            &self,
+            base_path: &Path,
+            version: u64,
+            object_store: &ObjectStore,
+        ) -> lance_core::Result<ManifestLocation> {
+            if self.is_readback_down.load(Ordering::SeqCst) {
+                return Err(lance_core::Error::io("simulated readback failure"));
+            }
+            RenameCommitHandler
+                .resolve_version_location(base_path, version, object_store)
+                .await
+        }
+
+        async fn commit(
+            &self,
+            manifest: &mut Manifest,
+            indices: Option<Vec<IndexMetadata>>,
+            base_path: &Path,
+            object_store: &ObjectStore,
+            manifest_writer: ManifestWriter,
+            naming_scheme: ManifestNamingScheme,
+            transaction: Option<ManifestTransaction>,
+        ) -> std::result::Result<ManifestLocation, CommitError> {
+            let lost_reply = self.next_commit.lock().unwrap().take();
+            let Some(lost_reply) = lost_reply else {
+                return RenameCommitHandler
+                    .commit(
+                        manifest,
+                        indices,
+                        base_path,
+                        object_store,
+                        manifest_writer,
+                        naming_scheme,
+                        transaction,
+                    )
+                    .await;
+            };
+
+            let mut manifest = manifest.clone();
+            let base_path = base_path.clone();
+            let object_store = object_store.clone();
+            let (release, released) = oneshot::channel();
+            let commit = tokio::spawn(async move {
+                released.await.unwrap();
+                RenameCommitHandler
+                    .commit(
+                        &mut manifest,
+                        indices,
+                        &base_path,
+                        &object_store,
+                        manifest_writer,
+                        naming_scheme,
+                        transaction,
+                    )
+                    .await
+            });
+            if lost_reply == LostReply::InFlight {
+                *self.in_flight.lock().unwrap() = Some((release, commit));
+            } else {
+                release.send(()).unwrap();
+                commit.await.unwrap()?;
+            }
+            self.is_readback_down
+                .store(lost_reply == LostReply::LandedUnreadable, Ordering::SeqCst);
+            Err(CommitError::OtherError(lance_core::Error::io(
+                "simulated lost commit reply",
+            )))
+        }
+    }
+
+    async fn create_lost_reply_namespace(
+        root: &str,
+    ) -> (ManifestNamespace, Arc<LostReplyCommitHandler>) {
+        let mut manifest_ns = create_manifest_namespace(root, true).await;
+        let handler = Arc::new(LostReplyCommitHandler::default());
+        let manifest_dataset = DatasetBuilder::from_uri(format!("{root}/{MANIFEST_TABLE_NAME}"))
+            .with_commit_handler(handler.clone())
+            .load()
+            .await
+            .unwrap();
+        manifest_ns.manifest_dataset = DatasetConsistencyWrapper::new(manifest_dataset);
+        (manifest_ns, handler)
+    }
+
+    async fn assert_latest_manifest_files_exist(manifest_ns: &ManifestNamespace) {
+        let dataset = manifest_ns.manifest_dataset.get().await.unwrap().clone();
+        let data_paths = manifest_data_paths(manifest_ns).await;
+        for file in dataset
+            .manifest()
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.files.iter())
+        {
+            assert!(
+                data_paths
+                    .iter()
+                    .any(|path| path.ends_with(file.path.as_str())),
+                "version {} references deleted data file {}",
+                dataset.version().version,
+                file.path
+            );
+        }
+        let index_paths = manifest_index_paths(manifest_ns).await;
+        for index in dataset.load_indices().await.unwrap().iter() {
+            let index_uuid = index.uuid.to_string();
+            assert!(
+                index_paths.iter().any(|path| path.contains(&index_uuid)),
+                "version {} references deleted index {} ({index_uuid})",
+                dataset.version().version,
+                index.name
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::readback_fails(LostReply::LandedUnreadable)]
+    #[case::put_still_in_flight(LostReply::InFlight)]
+    #[tokio::test]
+    async fn test_manifest_commit_with_unknown_outcome_keeps_staged_files(
+        #[case] lost_reply: LostReply,
+    ) {
+        let temp_dir = TempStdDir::default();
+        let temp_path = temp_dir.to_str().unwrap();
+        let (manifest_ns, handler) = create_lost_reply_namespace(temp_path).await;
+
+        *handler.next_commit.lock().unwrap() = Some(lost_reply);
+        let mut request = CreateNamespaceRequest::new();
+        request.id = Some(vec!["child".to_string()]);
+        let result = manifest_ns.create_namespace(request).await;
+        handler.recover().await;
+
+        // The commit is now visible, so a new reader must find every file it references.
+        let reopened = create_manifest_namespace(temp_path, true).await;
+        assert_latest_manifest_files_exist(&reopened).await;
+        assert!(reopened.manifest_contains_object("child").await.unwrap());
+
+        let error = result.unwrap_err();
+        assert!(error.is_commit_status_unknown(), "{error:?}");
+        assert!(
+            error.to_string().contains("simulated lost commit reply"),
+            "{error}"
+        );
+    }
+
+    /// Dropping the last entry stages no data file, so the landed commit can only be
+    /// recognized by its transaction.
+    #[tokio::test]
+    async fn test_manifest_lost_reply_when_dropping_last_entry_succeeds() {
+        let temp_dir = TempStdDir::default();
+        let temp_path = temp_dir.to_str().unwrap();
+        let (manifest_ns, handler) = create_lost_reply_namespace(temp_path).await;
+        let mut request = CreateNamespaceRequest::new();
+        request.id = Some(vec!["child".to_string()]);
+        manifest_ns.create_namespace(request).await.unwrap();
+
+        *handler.next_commit.lock().unwrap() = Some(LostReply::Landed);
+        let mut request = DropNamespaceRequest::new();
+        request.id = Some(vec!["child".to_string()]);
+        let result = manifest_ns.drop_namespace(request).await;
+
+        let reopened = create_manifest_namespace(temp_path, true).await;
+        assert_latest_manifest_files_exist(&reopened).await;
+        assert!(!reopened.manifest_contains_object("child").await.unwrap());
+        result.unwrap();
     }
 
     #[tokio::test]
