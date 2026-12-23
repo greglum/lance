@@ -148,8 +148,9 @@ def test_create_index_supported_int8_definition(tmp_path, index_type, metric):
 )
 @pytest.mark.parametrize("refine_factor", [None, 2])
 @pytest.mark.parametrize("index_mode", ["complete", "appended"])
+@pytest.mark.parametrize("repeat", range(20))
 def test_query_supported_int8_index(
-    tmp_path, index_type, metric, refine_factor, index_mode
+    tmp_path, index_type, metric, refine_factor, index_mode, repeat
 ):
     vectors = np.random.default_rng(13509).integers(
         -64, 64, size=(66, 8), dtype=np.int8
