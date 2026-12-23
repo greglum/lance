@@ -1137,6 +1137,56 @@ def test_add_columns_checks_every_file_of_the_list(tmp_path):
     assert dataset.to_table()["s"].to_pylist() == with_q
 
 
+@pytest.mark.parametrize(
+    "new_lists",
+    [
+        pytest.param([[[{"z": 1}, {"z": 9}], [{"z": 2}]], [[{"z": 3}]]], id="inner"),
+        pytest.param([[[{"z": 1}]], [[{"z": 2}], [{"z": 3}]]], id="outer"),
+    ],
+)
+def test_add_columns_rejects_nested_list_child_with_other_lengths(tmp_path, new_lists):
+    def nested(name):
+        return pa.list_(pa.list_(pa.struct([(name, pa.int64())])))
+
+    stored_lists = [[[{"p": 1}], [{"p": 2}]], [[{"p": 3}]]]
+    stored = pa.table({"id": [0, 1], "s": pa.array(stored_lists, nested("p"))})
+    dataset = lance.write_dataset(stored, tmp_path)
+
+    with pytest.raises(OSError, match="column `s` do not line up with the lists"):
+        _add_list_child(dataset, "reader", pa.array(new_lists, nested("z")))
+
+    dataset = lance.dataset(tmp_path)
+    assert dataset.version == 1
+    assert dataset.to_table() == stored
+
+
+@pytest.mark.parametrize("kind", ["blob_v2", "legacy_blob"])
+def test_add_columns_blob_child_below_a_stored_list(tmp_path, kind):
+    stored = pa.table({"id": [0, 1, 2, 3], "s": [[{"p": 1}], [{"p": 2}], None, []]})
+    dataset = lance.write_dataset(stored, tmp_path)
+    if kind == "blob_v2":
+        blob_type = pa.struct([("data", pa.large_binary()), ("uri", pa.utf8())])
+        metadata = {"ARROW:extension:name": "lance.blob.v2"}
+        item = {"b": {"data": b"xyz", "uri": None}}
+    else:
+        blob_type = pa.large_binary()
+        metadata = {"lance-encoding:blob": "true"}
+        item = {"b": b"xyz"}
+    child_type = pa.list_(pa.struct([pa.field("b", blob_type, metadata=metadata)]))
+
+    # A blob is checked through its description, like any other child.
+    with pytest.raises(OSError, match="column `s` do not line up with the lists"):
+        longer = pa.array([[item], [item, item], None, []], child_type)
+        _add_list_child(dataset, "reader", longer)
+    assert lance.dataset(tmp_path).version == 1
+
+    _add_list_child(dataset, "reader", pa.array([[item], [item], None, []], child_type))
+
+    merged = lance.dataset(tmp_path).to_table()["s"].to_pylist()
+    sizes = [row and [(item["p"], item["b"]["size"]) for item in row] for row in merged]
+    assert sizes == [[(1, 3)], [(2, 3)], None, []]
+
+
 def test_merge_columns(tmp_path: Path):
     table = pa.Table.from_pydict({"a": range(100), "b": range(100)})
     base_dir = tmp_path / "test"
