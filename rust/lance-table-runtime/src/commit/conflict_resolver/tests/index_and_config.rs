@@ -1730,6 +1730,251 @@ async fn test_mem_wal_index_over_missing_versions_checks_the_schema(#[case] drop
     }
 }
 
+/// One of the maps an `UpdateConfig` can update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdatedMap {
+    Config,
+    TableMetadata,
+    SchemaMetadata,
+    /// The metadata of field 0, `a`.
+    FieldMetadata,
+}
+
+impl UpdatedMap {
+    const ALL: [Self; 4] = [
+        Self::Config,
+        Self::TableMetadata,
+        Self::SchemaMetadata,
+        Self::FieldMetadata,
+    ];
+
+    fn of(self, manifest: &mut Manifest) -> &mut HashMap<String, String> {
+        match self {
+            Self::Config => &mut manifest.config,
+            Self::TableMetadata => &mut manifest.table_metadata,
+            Self::SchemaMetadata => &mut manifest.schema.metadata,
+            Self::FieldMetadata => &mut manifest.schema.field_by_id_mut(0_i32).unwrap().metadata,
+        }
+    }
+
+    fn update_config(self, update: UpdateMap) -> Operation {
+        let (mut config_updates, mut table_metadata_updates, mut schema_metadata_updates) =
+            (None, None, None);
+        let mut field_metadata_updates = HashMap::new();
+        match self {
+            Self::Config => config_updates = Some(update),
+            Self::TableMetadata => table_metadata_updates = Some(update),
+            Self::SchemaMetadata => schema_metadata_updates = Some(update),
+            Self::FieldMetadata => {
+                field_metadata_updates.insert(0_i32, update);
+            }
+        }
+        Operation::UpdateConfig {
+            config_updates,
+            table_metadata_updates,
+            schema_metadata_updates,
+            field_metadata_updates,
+        }
+    }
+}
+
+/// A cleaned-up version hides its transaction from `check_update_config_txn`,
+/// so an `UpdateConfig` compares the keys it updates at its read version and
+/// at the latest one. Every map holds `k` and `other` at the read version.
+/// `hidden` is the entry a cleaned-up transaction wrote: it conflicts only
+/// when it is in the map the update writes to.
+#[rstest::rstest]
+#[case::nothing_changed(&[("k", Some("late"))], false, None, false)]
+#[case::other_key_set(&[("k", Some("late"))], false, Some(("other", Some("hidden"))), false)]
+#[case::other_key_deleted(&[("k", None)], false, Some(("other", None)), false)]
+#[case::other_key_added(&[("k", Some("late"))], false, Some(("new", Some("hidden"))), false)]
+#[case::same_key_set(&[("k", Some("late"))], false, Some(("k", Some("hidden"))), true)]
+#[case::same_key_deleted(&[("k", Some("late"))], false, Some(("k", None)), true)]
+#[case::deleted_key_set(&[("k", None)], false, Some(("k", Some("hidden"))), true)]
+// Stricter than `upsert_key_conflict`, which lets two config deletes of one
+// key through: the two manifests cannot tell a delete from a delete that
+// followed another write.
+#[case::deleted_key_deleted(&[("k", None)], false, Some(("k", None)), true)]
+#[case::new_key_set_twice(&[("new", Some("late"))], false, Some(("new", Some("hidden"))), true)]
+#[case::replace_nothing_changed(&[("k", Some("late"))], true, None, false)]
+// A replacement would drop the key the hidden transaction wrote.
+#[case::replace_other_key_set(&[("k", Some("late"))], true, Some(("other", Some("hidden"))), true)]
+#[case::replace_other_key_deleted(&[("k", Some("late"))], true, Some(("other", None)), true)]
+#[case::replace_other_key_added(&[], true, Some(("new", Some("hidden"))), true)]
+#[tokio::test]
+async fn test_update_config_over_missing_versions_checks_updated_keys(
+    #[case] entries: &[(&str, Option<&str>)],
+    #[case] replace: bool,
+    #[case] hidden: Option<(&str, Option<&str>)>,
+    #[case] expected: bool,
+    #[values(
+        UpdatedMap::Config,
+        UpdatedMap::TableMetadata,
+        UpdatedMap::SchemaMetadata,
+        UpdatedMap::FieldMetadata
+    )]
+    updated: UpdatedMap,
+) {
+    let dataset = test_dataset(4, 2).await;
+    let mut read = dataset.manifest.as_ref().clone();
+    for map in UpdatedMap::ALL {
+        map.of(&mut read).extend([
+            ("k".to_string(), "read".to_string()),
+            ("other".to_string(), "read".to_string()),
+        ]);
+    }
+    let operation = updated.update_config(UpdateMap {
+        update_entries: entries.iter().map(|&entry| entry.into()).collect(),
+        replace,
+    });
+
+    for hidden_map in UpdatedMap::ALL {
+        let mut latest = read.clone();
+        match hidden {
+            Some((key, Some(value))) => {
+                hidden_map
+                    .of(&mut latest)
+                    .insert(key.to_string(), value.to_string());
+            }
+            Some((key, None)) => {
+                hidden_map.of(&mut latest).remove(key);
+            }
+            None => {}
+        }
+        assert_eq!(
+            super::super::missing_config::update_config_targets_changed(&operation, &read, &latest),
+            expected && hidden_map == updated,
+            "hidden change in {hidden_map:?}"
+        );
+    }
+}
+
+/// Field metadata updates are keyed by field id, so across a cleaned-up
+/// version the id must still name the column the transaction read: an
+/// overwrite assigns field ids again from 0. The updated field and the fields
+/// that contain it must keep their names and kinds. A change to a field
+/// nested in it, or to another field, leaves its metadata where it belongs.
+/// The read schema is `a: Int32, b: Int32, s: Struct<x: Int32>`.
+#[rstest::rstest]
+#[case::unchanged("a", "none", "a", false)]
+#[case::other_field_dropped("a", "drop", "b", false)]
+#[case::other_field_retyped("a", "retype", "b", false)]
+#[case::child_metadata_set("s", "set_metadata", "s.x", false)]
+#[case::child_added("s", "add_child", "s", false)]
+#[case::child_retyped("s", "retype", "s.x", false)]
+#[case::dropped("a", "drop", "a", true)]
+#[case::retyped("a", "retype", "a", true)]
+#[case::swapped_with_same_type_field("a", "swap_ids", "b", true)]
+#[case::parent_renamed("s.x", "rename", "s", true)]
+#[tokio::test]
+async fn test_field_metadata_update_over_missing_versions_checks_the_field(
+    #[case] updated: &str,
+    #[case] change: &str,
+    #[case] changed: &str,
+    #[case] expected_conflict: bool,
+) {
+    let dataset = test_dataset(4, 2).await;
+    let version = dataset.manifest.version;
+    let mut read = dataset.manifest.as_ref().clone();
+    read.schema = lance_core::datatypes::Schema::try_from(&Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, true),
+        Field::new(
+            "s",
+            DataType::Struct(vec![Field::new("x", DataType::Int32, true)].into()),
+            true,
+        ),
+    ]))
+    .unwrap();
+    let updated_id = read.schema.field(updated).unwrap().id;
+    let changed_id = read.schema.field(changed).unwrap().id;
+
+    let mut latest = read.clone();
+    latest.version = version + 2;
+    let next_id = latest.schema.max_field_id().unwrap() + 1;
+    match change {
+        "none" => {}
+        "drop" => latest.schema.fields.retain(|field| field.id != changed_id),
+        "swap_ids" => {
+            for field in &mut latest.schema.fields {
+                if field.id == updated_id {
+                    field.id = changed_id;
+                } else if field.id == changed_id {
+                    field.id = updated_id;
+                }
+            }
+        }
+        _ => {
+            let field = latest.schema.mut_field_by_id(changed_id).unwrap();
+            match change {
+                "retype" => {
+                    field.logical_type =
+                        lance_core::datatypes::LogicalType::try_from(&DataType::Int64).unwrap();
+                }
+                "rename" => field.name = "renamed".to_string(),
+                "set_metadata" => {
+                    field
+                        .metadata
+                        .insert("owner".to_string(), "hidden".to_string());
+                }
+                "add_child" => {
+                    let mut child =
+                        lance_core::datatypes::Field::new_arrow("y", DataType::Int32, true)
+                            .unwrap();
+                    child.id = next_id;
+                    child.parent_id = field.id;
+                    field.children.push(child);
+                }
+                other => panic!("unknown change: {other}"),
+            }
+        }
+    }
+    let transaction = Transaction::new_from_version(
+        version,
+        Operation::UpdateConfig {
+            config_updates: None,
+            table_metadata_updates: None,
+            schema_metadata_updates: None,
+            field_metadata_updates: HashMap::from([(
+                updated_id,
+                UpdateMap {
+                    update_entries: vec![("owner", "late").into()],
+                    replace: false,
+                },
+            )]),
+        },
+    );
+
+    let rebase = TransactionRebase::try_new(&dataset, transaction, None)
+        .await
+        .unwrap();
+    // With every version at hand the transactions themselves are checked.
+    rebase
+        .check_missing_config_changes(&[], &read, &latest)
+        .unwrap();
+    let result = rebase.check_missing_config_changes(&[version + 1], &read, &latest);
+
+    if expected_conflict {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, Error::RetryableCommitConflict { .. }),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("versions [{}]", version + 1)),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("fields and keys it updates"),
+            "{error}"
+        );
+    } else {
+        result.unwrap();
+    }
+}
+
 /// Commit each transaction in turn on top of `dataset`, each read at the
 /// version before it. Returns the latest dataset.
 async fn commit_each(dataset: &Table, transactions: Vec<fn(u64) -> Transaction>) -> Table {
