@@ -723,6 +723,7 @@ def test_duckdb_filter_on_polars_struct_field(tmp_path: Path):
         pytest.param(pc.field("u8") == 5, id="uint8"),
         pytest.param(pc.field("u8") < 300, id="uint8_out_of_range"),
         pytest.param(pc.field("u8") != -1, id="uint8_negative"),
+        pytest.param(pc.field("u8").isin([1, 5]), id="uint8_isin"),
         pytest.param(~(pc.field("u16") >= 5), id="uint16_not"),
         pytest.param(pc.field("u32") > 5, id="uint32"),
         pytest.param(pc.field("u64") <= 5, id="uint64"),
@@ -757,6 +758,8 @@ def test_pyarrow_filter_with_wider_literal(tmp_path: Path, expr, indexed):
                 [None if v is None else b"%04d" % v for v in values], pa.binary(4)
             ),
             "s": pa.array([{"i8": v} for v in values], pa.struct([("i8", pa.int8())])),
+            # Filters on the other columns must not depend on this one.
+            "tag": pa.array(["a"] * len(values)).dictionary_encode(),
         }
     )
     ds = lance.write_dataset(table, tmp_path, max_rows_per_file=6)
@@ -771,6 +774,116 @@ def test_pyarrow_filter_with_wider_literal(tmp_path: Path, expr, indexed):
     ds.delete(expr)
     kept = [i for i in range(len(values)) if i not in expected]
     assert sorted(ds.to_table()["id"].to_pylist()) == kept
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pc.field("tag") == "b", id="string_eq"),
+        pytest.param(pc.field("tag") != "b", id="string_ne"),
+        pytest.param(~(pc.field("tag") < "c"), id="string_not_lt"),
+        pytest.param((pc.field("tag") == "b").is_null(), id="string_is_null"),
+        pytest.param(pc.field("name") != "b", id="large_string"),
+        pytest.param(pc.field("code") > 10, id="int16_values"),
+        pytest.param(pc.field("s", "tag") == "a", id="struct_field"),
+        pytest.param(
+            (pc.field("tag") == "a") | (pc.field("code") == 30), id="two_columns"
+        ),
+    ],
+)
+@pytest.mark.parametrize("indexed", [False, True])
+def test_pyarrow_filter_on_dictionary_column(tmp_path: Path, expr, indexed):
+    """PyArrow casts a dictionary column to compare it with a literal, which
+    its Substrait serializer rejects. The PyArrow table filter is the expected
+    result."""
+    tags = [None, "a", "b", "c", "a", "b"]
+    codes = [None, 10, 20, 30, 10, 20]
+    tag_type = pa.dictionary(pa.int32(), pa.string())
+    table = pa.table(
+        {
+            "id": range(len(tags)),
+            "tag": pa.array(tags, tag_type),
+            # pandas stores a categorical column of strings as this type
+            "name": pa.array(tags, pa.large_string())
+            .dictionary_encode()
+            .cast(pa.dictionary(pa.int8(), pa.large_string())),
+            "code": pa.array(codes, pa.int16()).dictionary_encode(),
+            "s": pa.array([{"tag": v} for v in tags], pa.struct([("tag", tag_type)])),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=4)
+    if indexed:
+        ds.create_scalar_index("tag", "BITMAP")
+        ds.create_scalar_index("name", "BITMAP")
+        ds.create_scalar_index("code", "BTREE")
+
+    expected = table.filter(expr)["id"].to_pylist()
+    assert 0 < len(expected) < table.num_rows
+    assert sorted(ds.to_table(filter=expr)["id"].to_pylist()) == expected
+    assert ds.count_rows(filter=expr) == len(expected)
+
+    ds.delete(expr)
+    kept = [i for i in range(len(tags)) if i not in expected]
+    assert sorted(ds.to_table()["id"].to_pylist()) == kept
+
+
+@pytest.mark.parametrize(
+    "values, expr",
+    [
+        pytest.param(
+            pa.array([0.5, 0.7, None], pa.float32()),
+            pc.field("d").isin([0.7]),
+            id="float32_isin",
+        ),
+        pytest.param(
+            pa.array([-0.0, 0.0, None], pa.float64()),
+            pc.field("d") == 0.0,
+            id="float64_signed_zero",
+        ),
+        pytest.param(
+            pa.array([True, False, None]),
+            pc.field("d") == pc.scalar(True),
+            id="bool",
+        ),
+    ],
+)
+def test_pyarrow_filter_rejects_other_dictionaries(tmp_path: Path, values, expr):
+    """Lance does not filter a dictionary of floats or booleans the way it
+    filters a plain column of them. It compares -0.0 and 0.0 in a dictionary
+    as different values, for one. These filters are still rejected."""
+    table = pa.table({"id": range(3), "d": values.dictionary_encode()})
+    ds = lance.write_dataset(table, tmp_path)
+    with pytest.raises(pa.ArrowInvalid, match="unsafe casts"):
+        ds.to_table(filter=expr)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pc.field("tag").isin(["a"]), id="isin"),
+        pytest.param(pc.field("tag").isin(["a"]).is_null(), id="isin_is_null"),
+        pytest.param(pc.field("code").isin([float(2**53)]), id="float_isin"),
+        pytest.param(pc.if_else(pc.field("tag") == "a", False, True), id="if_else"),
+        pytest.param(
+            (pc.field("tag") == "b") | ~pc.field("code").isin([0]), id="nested_isin"
+        ),
+    ],
+)
+def test_pyarrow_filter_rejects_dictionary_isin_and_if_else(tmp_path: Path, expr):
+    """Lance evaluates `isin` and `if_else` differently from PyArrow for null
+    values, and `isin` for floats and large integers. On a dictionary column they
+    are rejected, so that `delete` cannot remove rows that PyArrow leaves out."""
+    table = pa.table(
+        {
+            "id": range(3),
+            "tag": pa.array(["a", None, "b"]).dictionary_encode(),
+            "code": pa.array([2**53, 2**53 + 1, None], pa.int64()).dictionary_encode(),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path)
+    with pytest.raises(pa.ArrowInvalid, match="unsafe casts"):
+        ds.delete(expr)
+    assert ds.count_rows() == 3
 
 
 def test_duckdb_filter_on_nanosecond_timestamp(tmp_path: Path):
