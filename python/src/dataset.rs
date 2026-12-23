@@ -585,6 +585,20 @@ fn branch_to_py(py: Python<'_>, branch: BranchContents) -> PyResult<Py<PyAny>> {
     dict.into_py_any(py)
 }
 
+fn ref_page_to_py<T>(
+    py: Python<'_>,
+    (mut entries, next): (Vec<(String, T)>, Option<String>),
+    convert: fn(Python<'_>, T) -> PyResult<Py<PyAny>>,
+) -> PyResult<(Py<PyDict>, Option<String>)> {
+    // The runtime selects keys in name order but reads their metadata concurrently.
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let page = PyDict::new(py);
+    for (name, contents) in entries {
+        page.set_item(name, convert(py, contents)?)?;
+    }
+    Ok((page.unbind(), next))
+}
+
 fn tag_update_result<T>(result: lance::Result<T>) -> PyResult<T> {
     match result {
         Err(err @ Error::RefConflict { .. }) => Err(PyValueError::new_err(err.to_string())),
@@ -2550,12 +2564,12 @@ impl Dataset {
         versions.iter().map(|v| version_to_py(py, v)).collect()
     }
 
-    fn _version_as_of(
+    fn _checkout_as_of(
         &self,
         py: Python<'_>,
         matches_timestamp: Py<PyAny>,
-    ) -> PyResult<Option<u64>> {
-        let lookup = self.ds.version_as_of_matching(move |timestamp| {
+    ) -> PyResult<Option<Self>> {
+        let lookup = self.ds.checkout_as_of_matching(move |timestamp| {
             // A comparison can run Python code, including calls back into Lance.
             tokio::task::block_in_place(|| {
                 Python::attach(|py| {
@@ -2566,7 +2580,11 @@ impl Dataset {
                 })
             })
         });
-        rt().block_on(Some(py), lookup)?.infer_error()?
+        let snapshot = rt().block_on(Some(py), lookup)?.infer_error()??;
+        Ok(snapshot.map(|ds| Self {
+            uri: ds.uri().to_string(),
+            ds: Arc::new(ds),
+        }))
     }
 
     fn count_versions(self_: PyRef<'_, Self>) -> PyResult<u64> {
@@ -2994,6 +3012,21 @@ impl Dataset {
         pytags.into_py_any(py)
     }
 
+    fn tags_page(
+        &self,
+        py: Python<'_>,
+        limit: usize,
+        start_after: Option<&str>,
+    ) -> PyResult<(Py<PyDict>, Option<String>)> {
+        let page = rt()
+            .block_on(
+                Some(py),
+                self.ds.tags().fetch_page(start_after, Some(limit)),
+            )?
+            .infer_error()?;
+        ref_page_to_py(py, page, tag_to_py)
+    }
+
     fn get_tag(self_: PyRef<'_, Self>, tag: String) -> PyResult<Py<PyAny>> {
         let tag_content =
             rt().block_on(None, self_.ds.tags().get(&tag))?
@@ -3168,6 +3201,21 @@ impl Dataset {
             pybranches.set_item(name, branch_to_py(py, meta)?)?;
         }
         Ok(pybranches.into())
+    }
+
+    fn branches_page(
+        &self,
+        py: Python<'_>,
+        limit: usize,
+        start_after: Option<&str>,
+    ) -> PyResult<(Py<PyDict>, Option<String>)> {
+        let page = rt()
+            .block_on(
+                Some(py),
+                self.ds.branches().fetch_page(start_after, Some(limit)),
+            )?
+            .infer_error()?;
+        ref_page_to_py(py, page, branch_to_py)
     }
 
     fn replace_branch_metadata(
