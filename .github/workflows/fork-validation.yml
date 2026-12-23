@@ -1,0 +1,59 @@
+name: Fork validation
+run-name: bindings b0760198752e4fa76df99fcf4378b399940a1f54
+
+on:
+  push:
+    branches: ["fork-validation/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-validation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'greglum/lance'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: b0760198752e4fa76df99fcf4378b399940a1f54
+          persist-credentials: false
+      - name: Confirm the tested commit
+        run: test "$(git rev-parse HEAD)" = "b0760198752e4fa76df99fcf4378b399940a1f54"
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h .
+      - name: Validate
+        shell: bash
+        run: |
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler libssl-dev
+          pipx install uv==0.13.9
+          export CARGO_BUILD_JOBS=2
+          cd python
+          cargo fmt --all -- --check
+          ALL_FEATURES=$(cargo metadata --format-version=1 --no-deps --locked | jq -r '.packages[] | .features | keys | .[]' | grep -v protoc | sort -u | paste -sd, -)
+          test -n "$ALL_FEATURES"
+          cargo clippy --profile ci --locked --features "$ALL_FEATURES" --tests -- -D warnings
+          export UV_PYTHON=3.14
+          uv sync --locked --no-install-project
+          uv run --no-sync maturin develop --uv --locked --profile ci
+          cd ..
+          doc_status=0
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked -p lance-table -p lance-table-runtime -p lance || doc_status=$?
+          cd python
+          uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+          uv run --no-sync pytest --doctest-modules --pyargs lance
+          exit "$doc_status"
+      - name: Report disk space
+        if: always()
+        run: df -h .
