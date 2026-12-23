@@ -1,0 +1,52 @@
+name: Fork validation
+run-name: java-lint 6a24576ae0ed60b4833eed1a5bc5e89069cac624
+
+on:
+  push:
+    branches: ["fork-validation/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-validation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'greglum/lance'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: 6a24576ae0ed60b4833eed1a5bc5e89069cac624
+          persist-credentials: false
+      - name: Confirm the tested commit
+        run: test "$(git rev-parse HEAD)" = "6a24576ae0ed60b4833eed1a5bc5e89069cac624"
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h .
+      - name: Validate
+        shell: bash
+        run: |
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler libssl-dev
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          export CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+          cd java
+          cd lance-jni
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cd ..
+          ./mvnw -B --version || (sleep 10 && ./mvnw -B --version)
+          ./mvnw -B spotless:check
+      - name: Report disk space
+        if: always()
+        run: df -h .
