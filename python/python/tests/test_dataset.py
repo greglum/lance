@@ -9342,23 +9342,29 @@ def test_merge_insert_rewrite_columns_partial_struct(tmp_path, indexed):
     assert ds.latest_version == version
 
 
-@pytest.mark.parametrize("whole", ["packed_struct", "map"])
+@pytest.mark.parametrize("whole", ["packed_struct", "map", "packed_struct_order"])
 def test_merge_insert_rewrite_columns_partial_whole_field(tmp_path, whole):
     """`write_mode("rewrite_columns")` still refuses a source that leaves out
-    part of a packed struct or of a map value, even beside a partial struct.
-    Those are stored whole."""
+    part of a packed struct or of a map value, or that gives the fields of a
+    packed struct in another order, even beside a partial struct. Those are
+    stored whole."""
     pair = pa.struct([("x", pa.int64()), ("y", pa.int64())])
     half = pa.struct([("x", pa.int64())])
-    if whole == "packed_struct":
-        stored = pa.field("w", pair, metadata={"lance-encoding:packed": "true"})
-        value = {"x": 1, "y": 10}
-        patch = pa.array([{"x": 100}], type=half)
-        missing = "w.y"
-    else:
+    if whole == "map":
         stored = pa.field("w", pa.map_(pa.string(), pair))
         value = [("k", {"x": 1, "y": 10})]
         patch = pa.array([[("k", {"x": 100})]], type=pa.map_(pa.string(), half))
-        missing = "w.entries.value.y"
+        error = r"missing=\[w\.entries\.value\.y\]"
+    else:
+        stored = pa.field("w", pair, metadata={"lance-encoding:packed": "true"})
+        value = {"x": 1, "y": 10}
+        if whole == "packed_struct":
+            patch = pa.array([{"x": 100}], type=half)
+            error = r"missing=\[w\.y\]"
+        else:
+            swapped = pa.struct([("y", pa.int64()), ("x", pa.int64())])
+            patch = pa.array([{"y": 200, "x": 100}], type=swapped)
+            error = "covers every dataset column"
     initial = pa.table(
         {
             "id": [1],
@@ -9371,7 +9377,7 @@ def test_merge_insert_rewrite_columns_partial_whole_field(tmp_path, whole):
     source = pa.table(
         {"id": [1], "w": patch, "info": pa.array([{"x": 100}], type=half)}
     )
-    with pytest.raises(OSError, match=rf"missing=\[{re.escape(missing)}\]"):
+    with pytest.raises(OSError, match=error):
         (
             ds.merge_insert("id")
             .when_matched_update_all()

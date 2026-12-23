@@ -1160,21 +1160,54 @@ def test_add_columns_rejects_nested_list_child_with_other_lengths(tmp_path, new_
     assert dataset.to_table() == stored
 
 
-@pytest.mark.parametrize("kind", ["blob_v2", "legacy_blob"])
-def test_add_columns_blob_child_below_a_stored_list(tmp_path, kind):
+@pytest.mark.parametrize(
+    "child, value, read_back",
+    [
+        pytest.param(
+            pa.field(
+                "z",
+                pa.struct([("data", pa.large_binary()), ("uri", pa.utf8())]),
+                metadata={"ARROW:extension:name": "lance.blob.v2"},
+            ),
+            {"data": b"xyz", "uri": None},
+            3,
+            id="blob_v2",
+        ),
+        pytest.param(
+            pa.field("z", pa.large_binary(), metadata={"lance-encoding:blob": "true"}),
+            b"xyz",
+            3,
+            id="legacy_blob",
+        ),
+        pytest.param(
+            pa.field("z", pa.utf8(), metadata={"ARROW:extension:name": "arrow.json"}),
+            '{"a":1}',
+            '{"a":1}',
+            id="json",
+        ),
+        pytest.param(
+            pa.field("z", pa.dictionary(pa.int8(), pa.utf8())),
+            "abc",
+            "abc",
+            id="dictionary",
+        ),
+        pytest.param(pa.field("z", pa.string_view()), "abc", "abc", id="string_view"),
+        pytest.param(
+            pa.field("z", pa.list_(pa.float32(), 2)),
+            [1.0, 2.0],
+            [1.0, 2.0],
+            id="fixed_size_list",
+        ),
+    ],
+)
+def test_add_columns_list_child_kept_in_another_form(tmp_path, child, value, read_back):
+    # These children are stored or read in another form than they are written in.
+    # The check has to read them the way a scan does, or it would refuse them all.
     stored = pa.table({"id": [0, 1, 2, 3], "s": [[{"p": 1}], [{"p": 2}], None, []]})
     dataset = lance.write_dataset(stored, tmp_path)
-    if kind == "blob_v2":
-        blob_type = pa.struct([("data", pa.large_binary()), ("uri", pa.utf8())])
-        metadata = {"ARROW:extension:name": "lance.blob.v2"}
-        item = {"b": {"data": b"xyz", "uri": None}}
-    else:
-        blob_type = pa.large_binary()
-        metadata = {"lance-encoding:blob": "true"}
-        item = {"b": b"xyz"}
-    child_type = pa.list_(pa.struct([pa.field("b", blob_type, metadata=metadata)]))
+    child_type = pa.list_(pa.struct([child]))
+    item = {"z": value}
 
-    # A blob is checked through its description, like any other child.
     with pytest.raises(OSError, match="column `s` do not line up with the lists"):
         longer = pa.array([[item], [item, item], None, []], child_type)
         _add_list_child(dataset, "reader", longer)
@@ -1182,9 +1215,18 @@ def test_add_columns_blob_child_below_a_stored_list(tmp_path, kind):
 
     _add_list_child(dataset, "reader", pa.array([[item], [item], None, []], child_type))
 
+    def seen(item):
+        # A blob reads back as its description.
+        z = item["z"]
+        return item["p"], z["size"] if isinstance(z, dict) else z
+
     merged = lance.dataset(tmp_path).to_table()["s"].to_pylist()
-    sizes = [row and [(item["p"], item["b"]["size"]) for item in row] for row in merged]
-    assert sizes == [[(1, 3)], [(2, 3)], None, []]
+    assert [row and [seen(item) for item in row] for row in merged] == [
+        [(1, read_back)],
+        [(2, read_back)],
+        None,
+        [],
+    ]
 
 
 def test_merge_columns(tmp_path: Path):
