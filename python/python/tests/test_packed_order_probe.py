@@ -94,3 +94,35 @@ def test_merge_with_reordered_struct_keeps_other_rows(
         expected = rows
     stored = lance.dataset(tmp_path).to_table().sort_by("id")["w"].to_pylist()
     assert stored == expected
+
+
+@pytest.mark.parametrize("write", ["append", "merge_one_left_out"])
+@pytest.mark.parametrize("rest", [("b", pa.int64(), 5), ("s", pa.string(), "one")])
+def test_reordered_struct_inside_a_packed_struct(tmp_path, rest, write):
+    """2.3 files can hold a plain struct inside a packed one."""
+    name, type_, other = rest
+    field = pa.field("w", pa.struct([("a", XY), (name, type_)]), metadata=PACKED)
+    rows = [{"a": {"x": n, "y": 10 * n}, name: other} for n in (1, 3)]
+    table = pa.table(
+        {
+            "id": pa.array([1, 3], pa.int64()),
+            "w": pa.array(rows, field.type),
+            "extra": pa.array([7, 9], pa.int64()),
+        },
+        schema=pa.schema([("id", pa.int64()), field, ("extra", pa.int64())]),
+    )
+    ds = lance.write_dataset(table, tmp_path, data_storage_version="2.3")
+    new = {"a": {"x": 2, "y": 20}, name: other}
+    source = {
+        "id": pa.array([5 if write == "append" else 1], pa.int64()),
+        "w": pa.array([new], pa.struct([("a", YX), (name, type_)])),
+    }
+    if write == "append":
+        source["extra"] = pa.array([11], pa.int64())
+        lance.write_dataset(pa.table(source), tmp_path, mode="append")
+        expected = [*rows, new]
+    else:
+        ds.merge_insert("id").when_matched_update_all().execute(pa.table(source))
+        expected = [new, rows[1]]
+    stored = lance.dataset(tmp_path).to_table().sort_by("id")["w"].to_pylist()
+    assert stored == expected
