@@ -1827,7 +1827,8 @@ mod tests {
     use crate::{CommitBuilder, FragReadConfig, InsertBuilder, Table, WriteParams};
 
     use super::{
-        BlankPlan, DeletionRestorer, Error, add_blanks, blank_plans, compact_blank_source,
+        BlankPlan, DeletionRestorer, Error, Fragment, Updater, add_blanks, blank_plans,
+        compact_blank_source,
     };
 
     /// For tests that do not care which version they run against: the blank a
@@ -3438,6 +3439,15 @@ mod tests {
             Field::new("id", DataType::Int32, false),
             Arc::new(Int32Array::from((0..rows).collect::<Vec<_>>())),
         );
+        table_with_deletions(batch, deleted_offsets, version, max_rows_per_group).await
+    }
+
+    async fn table_with_deletions(
+        batch: RecordBatch,
+        deleted_offsets: &[u32],
+        version: LanceFileVersion,
+        max_rows_per_group: usize,
+    ) -> Table {
         let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
         let params = WriteParams {
             data_storage_version: Some(version),
@@ -3670,6 +3680,255 @@ mod tests {
         assert!(updater.next().await.unwrap().is_none());
         let updated = updater.finish().await.unwrap();
         assert_eq!(updated.files.len(), 2);
+    }
+
+    /// A struct array with one int32 child that counts up from zero.
+    fn struct_of_ints(child: &str, rows: usize) -> StructArray {
+        let fields = Fields::from(vec![Field::new(child, DataType::Int32, true)]);
+        let values = Int32Array::from((0..rows as i32).collect::<Vec<_>>());
+        StructArray::new(fields, vec![Arc::new(values)], None)
+    }
+
+    /// One column named `s` of lists over `items`, with the given lengths and validity.
+    fn list_batch(items: ArrayRef, lengths: &[usize], valid: &[bool]) -> RecordBatch {
+        let item = Arc::new(Field::new("item", items.data_type().clone(), true));
+        let lists = GenericListArray::<i32>::new(
+            item.clone(),
+            OffsetBuffer::from_lengths(lengths.iter().copied()),
+            items,
+            Some(NullBuffer::from(valid.to_vec())),
+        );
+        batch_of(Field::new("s", DataType::List(item), true), Arc::new(lists))
+    }
+
+    /// One `list<struct<child: int32>>` column named `s`, with a list of the given
+    /// length in each row and a null list for `None`.
+    fn list_of_struct_batch(child: &str, lengths: &[Option<usize>]) -> RecordBatch {
+        let valid = lengths.iter().map(Option::is_some).collect::<Vec<_>>();
+        let lengths = lengths
+            .iter()
+            .map(|length| length.unwrap_or(0))
+            .collect::<Vec<_>>();
+        let items = struct_of_ints(child, lengths.iter().sum());
+        list_batch(Arc::new(items), &lengths, &valid)
+    }
+
+    /// Hands `new_values` to an updater of fragment 0 and finishes it.
+    async fn finish_update(
+        table: &Table,
+        new_values: RecordBatch,
+    ) -> (Updater, lance_core::Result<Fragment>) {
+        let fragment = table.get_fragment(0).unwrap();
+        let mut updater = fragment
+            .updater_with_version::<&str>(
+                None,
+                None,
+                Some(4),
+                None,
+                ConcreteFileVersion::V2_2,
+                || 1024,
+                FragReadConfig::default(),
+            )
+            .await
+            .unwrap();
+        let live_rows = updater.next().await.unwrap().unwrap().num_rows();
+        assert_eq!(live_rows, new_values.num_rows());
+        updater.update(new_values).await.unwrap();
+        let result = updater.finish().await;
+        (updater, result)
+    }
+
+    /// Commits a schema change to fragment 0, with or without a new data file.
+    async fn commit_merge(table: &Table, fragment: Fragment, schema: LanceSchema) -> Table {
+        let operation = Operation::Merge {
+            fragments: vec![fragment],
+            schema,
+            preserves_nullability: false,
+        };
+        CommitBuilder::new(table)
+            .execute(Transaction::new(table.version_id(), operation, None))
+            .await
+            .unwrap()
+    }
+
+    fn assert_lists_do_not_line_up(result: lance_core::Result<Fragment>) {
+        let err = result.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(
+                "the new values for column `s` do not line up with the lists stored in fragment 0"
+            ) && msg.contains("Cannot merge list struct arrays with different offsets"),
+            "{msg}"
+        );
+    }
+
+    /// Adds `new_values` to fragment 0 and checks that the updater keeps the new
+    /// data file only when the lists line up.
+    async fn check_added_child(table: &Table, new_values: RecordBatch, lines_up: bool) {
+        let stored_files = table.get_fragment(0).unwrap().metadata().files.len();
+        let (_, result) = finish_update(table, new_values).await;
+        if lines_up {
+            assert_eq!(result.unwrap().files.len(), stored_files + 1);
+        } else {
+            assert_lists_do_not_line_up(result);
+        }
+    }
+
+    // The stored lists have 2, 1 and 0 items and then a null list.
+    #[rstest]
+    #[case::same_lengths(&[Some(2), Some(1), Some(0), None], &[], true)]
+    #[case::null_and_empty_swapped(&[Some(2), Some(1), None, Some(0)], &[], true)]
+    #[case::one_item_longer(&[Some(2), Some(2), Some(0), None], &[], false)]
+    #[case::same_total_shifted(&[Some(1), Some(2), Some(0), None], &[], false)]
+    #[case::items_where_the_stored_list_is_null(&[Some(2), Some(1), Some(0), Some(2)], &[], false)]
+    #[case::deleted_row_is_not_compared(&[Some(2), Some(0), None], &[1], true)]
+    #[case::longer_beside_a_deleted_row(&[Some(2), Some(1), None], &[1], false)]
+    #[tokio::test]
+    async fn test_finish_checks_a_child_added_to_a_stored_list(
+        #[case] new_lengths: &[Option<usize>],
+        #[case] deleted_offsets: &[u32],
+        #[case] lines_up: bool,
+    ) {
+        let stored = list_of_struct_batch("p", &[Some(2), Some(1), Some(0), None]);
+        let table =
+            table_with_deletions(stored, deleted_offsets, LanceFileVersion::V2_2, 1024).await;
+
+        let (mut updater, result) =
+            finish_update(&table, list_of_struct_batch("z", new_lengths)).await;
+        if lines_up {
+            assert_eq!(result.unwrap().files.len(), 2);
+            return;
+        }
+        assert_lists_do_not_line_up(result);
+
+        // The new file is gone, so the updater must not hand out the fragment without it.
+        assert_eq!(updater.fragment().metadata().files.len(), 1);
+        let again = updater.finish().await.unwrap_err();
+        assert!(
+            again.to_string().contains("was already rejected"),
+            "{again}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_finish_accepts_items_hidden_under_a_null_list() {
+        let stored = list_of_struct_batch("p", &[Some(2), Some(1), Some(0), None]);
+        let table = table_with_deletions(stored, &[], LanceFileVersion::V2_2, 1024).await;
+        // The last list is null and still spans three items, which a read drops.
+        let new_values = list_batch(
+            Arc::new(struct_of_ints("z", 6)),
+            &[2, 1, 0, 3],
+            &[true, true, true, false],
+        );
+        check_added_child(&table, new_values, true).await;
+    }
+
+    // Two stored files hold children of the same list. The first holds only null
+    // lists, which line up with anything, so the second has to be read as well.
+    #[rstest]
+    #[case::same_lengths(&[Some(1), Some(1)], true)]
+    #[case::one_item_longer(&[Some(1), Some(2)], false)]
+    #[tokio::test]
+    async fn test_finish_checks_every_stored_file_of_the_list(
+        #[case] new_lengths: &[Option<usize>],
+        #[case] lines_up: bool,
+    ) {
+        let stored = list_of_struct_batch("p", &[None, None]);
+        let table = table_with_deletions(stored, &[], LanceFileVersion::V2_2, 1024).await;
+        // The first child with real lists is taken as it is.
+        let (updater, fragment) =
+            finish_update(&table, list_of_struct_batch("q", &[Some(1), Some(1)])).await;
+        let fragment = fragment.unwrap();
+        assert_eq!(fragment.files.len(), 2);
+        let table = commit_merge(&table, fragment, updater.schema().unwrap().clone()).await;
+
+        check_added_child(&table, list_of_struct_batch("z", new_lengths), lines_up).await;
+    }
+
+    // `s` is a list of structs with an int `m` and a list `k`. The fragment has a
+    // file for `m` and none for `k`, so only `m` carries the lengths of `s`.
+    #[rstest]
+    #[case::same_lengths(&[2, 1], true)]
+    #[case::other_lengths(&[1, 2], false)]
+    #[tokio::test]
+    async fn test_finish_checks_an_outer_list_when_the_inner_list_has_no_file(
+        #[case] new_lengths: &[usize],
+        #[case] lines_up: bool,
+    ) {
+        let inner_item = |child: &str| {
+            let fields = Fields::from(vec![Field::new(child, DataType::Int32, true)]);
+            Arc::new(Field::new("item", DataType::Struct(fields), true))
+        };
+        let k_of = |child: &str| Field::new("k", DataType::List(inner_item(child)), true);
+
+        let stored = list_of_struct_batch("m", &[Some(2), Some(1)]);
+        let table = table_with_deletions(stored, &[], LanceFileVersion::V2_2, 1024).await;
+        // Add `s.k`, a list of `struct<p>`, to the schema alone.
+        let outer_item = Field::new(
+            "item",
+            DataType::Struct(Fields::from(vec![k_of("p")])),
+            true,
+        );
+        let with_k = Schema::new(vec![Field::new(
+            "s",
+            DataType::List(Arc::new(outer_item)),
+            true,
+        )]);
+        let mut schema = table.schema().merge(&with_k).unwrap();
+        schema
+            .try_set_field_id(table.schema().max_field_id())
+            .unwrap();
+        let fragment = table.get_fragment(0).unwrap().metadata().clone();
+        let table = commit_merge(&table, fragment, schema).await;
+
+        // Every item of the new `s` has a list `k` of one `struct<z>`.
+        let items = new_lengths.iter().sum::<usize>();
+        let k = GenericListArray::<i32>::new(
+            inner_item("z"),
+            OffsetBuffer::from_lengths(vec![1; items]),
+            Arc::new(struct_of_ints("z", items)),
+            None,
+        );
+        let outer_items = StructArray::new(Fields::from(vec![k_of("z")]), vec![Arc::new(k)], None);
+        let new_values = list_batch(
+            Arc::new(outer_items),
+            new_lengths,
+            &vec![true; new_lengths.len()],
+        );
+        check_added_child(&table, new_values, lines_up).await;
+    }
+
+    // A packed struct is stored under its own field id, not under its children's.
+    #[rstest]
+    #[case::same_lengths(&[Some(2), Some(1)], true)]
+    #[case::other_lengths(&[Some(1), Some(2)], false)]
+    #[tokio::test]
+    async fn test_finish_checks_a_stored_list_of_packed_structs(
+        #[case] new_lengths: &[Option<usize>],
+        #[case] lines_up: bool,
+    ) {
+        let ints =
+            |rows: i32| Arc::new(Int32Array::from((0..rows).collect::<Vec<_>>())) as ArrayRef;
+        let pair = Fields::from(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]);
+        let packed = Field::new("pk", DataType::Struct(pair.clone()), false)
+            .with_metadata(HashMap::from([("packed".to_string(), "true".to_string())]));
+        let items = StructArray::new(
+            Fields::from(vec![packed]),
+            vec![Arc::new(StructArray::new(
+                pair,
+                vec![ints(3), ints(3)],
+                None,
+            ))],
+            None,
+        );
+        let stored = list_batch(Arc::new(items), &[2, 1], &[true, true]);
+        let table = table_with_deletions(stored, &[], LanceFileVersion::V2_2, 1024).await;
+
+        check_added_child(&table, list_of_struct_batch("z", new_lengths), lines_up).await;
     }
 
     #[rstest]
