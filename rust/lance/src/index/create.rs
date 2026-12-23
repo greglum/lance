@@ -2681,20 +2681,37 @@ mod tests {
         }
     }
 
+    // Casting the item of an indexed list gives only the item a new field id:
+    // the list keeps its id and its logical type, and still must conflict.
     #[rstest]
-    #[case::cast_indexed("value", true)]
-    #[case::cast_unrelated("other", false)]
+    #[case::cast_indexed("value", "value", true)]
+    #[case::cast_unrelated("value", "other", false)]
+    #[case::cast_item_of_indexed_list("labels", "labels.item", true)]
+    #[case::cast_next_to_indexed_list("labels", "other", false)]
     #[tokio::test]
     async fn test_alter_columns_cast_after_concurrent_create_index(
+        #[case] indexed: &str,
         #[case] column: &str,
         #[case] expect_conflict: bool,
     ) {
-        let batch = arrow_array::record_batch!(
-            ("id", Int32, [1, 2, 3]),
-            ("value", Int32, [Some(10), None, Some(20)]),
-            ("other", Int32, [Some(100), None, Some(200)])
-        )
-        .unwrap();
+        let labels = ListArray::from_iter_primitive::<Int32Type, _, _>([
+            Some(vec![Some(1), Some(2)]),
+            None,
+            Some(vec![Some(2), None]),
+        ]);
+        let columns: [(&str, Arc<dyn Array>); 4] = [
+            ("id", Arc::new(Int32Array::from(vec![1, 2, 3]))),
+            (
+                "value",
+                Arc::new(Int32Array::from(vec![Some(10), None, Some(20)])),
+            ),
+            (
+                "other",
+                Arc::new(Int32Array::from(vec![Some(100), None, Some(200)])),
+            ),
+            ("labels", Arc::new(labels)),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
         let reader =
             RecordBatchIterator::new([Ok(batch.clone()), Ok(batch.clone())], batch.schema());
         let mut handle1 = Dataset::write(
@@ -2710,12 +2727,22 @@ mod tests {
         assert_eq!(handle1.get_fragments().len(), 2);
         let mut handle2 = handle1.clone();
 
-        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+        let (index_type, builtin, filter) = match indexed {
+            "value" => (IndexType::BTree, BuiltinIndexType::BTree, "value = 10"),
+            "labels" => (
+                IndexType::LabelList,
+                BuiltinIndexType::LabelList,
+                "array_has_any(labels, [1])",
+            ),
+            other => panic!("no index is defined for column {other}"),
+        };
+        let params = ScalarIndexParams::for_builtin(builtin);
+        let index_name = format!("{indexed}_idx");
         handle1
             .create_index(
-                &["value"],
-                IndexType::BTree,
-                Some("value_idx".to_string()),
+                &[indexed],
+                index_type,
+                Some(index_name.clone()),
                 &params,
                 false,
             )
@@ -2752,17 +2779,17 @@ mod tests {
             handle1.schema().field(column).unwrap().data_type(),
             expected_type
         );
-        let indices = handle1.load_indices_by_name("value_idx").await.unwrap();
+        let indices = handle1.load_indices_by_name(&index_name).await.unwrap();
         assert_eq!(indices.len(), 1);
 
         let mut indexed_scan = handle1.scan();
-        indexed_scan.filter("value = 10").unwrap();
+        indexed_scan.filter(filter).unwrap();
         let plan = indexed_scan.explain_plan(false).await.unwrap();
         assert!(plan.contains("ScalarIndexQuery"), "{plan}");
         let indexed = indexed_scan.try_into_batch().await.unwrap();
         let mut scanner = handle1.scan();
         scanner.use_scalar_index(false);
-        scanner.filter("value = 10").unwrap();
+        scanner.filter(filter).unwrap();
         assert_eq!(indexed, scanner.try_into_batch().await.unwrap());
         assert_eq!(indexed.num_rows(), 2);
     }

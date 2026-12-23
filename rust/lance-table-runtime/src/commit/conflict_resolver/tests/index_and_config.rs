@@ -215,6 +215,152 @@ async fn test_merge_over_create_index(
     }
 }
 
+/// A cast of a field nested in an index dependency, such as the item of an
+/// indexed list, leaves the dependency's own id and logical type alone. A
+/// real cast gives the child a new id and a hand-built merge can retype it in
+/// place. Both must conflict, and a cast next to the dependency must not.
+#[rstest::rstest]
+#[case::list_item("labels", "labels.item", true)]
+#[case::large_list_item("large_labels", "large_labels.item", true)]
+#[case::multivector_item("multivector", "multivector.item", true)]
+#[case::struct_in_list("points", "points.item.x", true)]
+#[case::struct_in_large_list("large_points", "large_points.item.x", true)]
+#[case::struct_in_fixed_size_list("fixed_points", "fixed_points.item.x", true)]
+#[case::nested_struct_leaf("s.t.a", "s.t.a", true)]
+#[case::child_of_struct_dependency("s.t", "s.t.c", true)]
+#[case::struct_sibling("s.t.a", "s.t.c", false)]
+#[case::struct_uncle("s.t.a", "s.a", false)]
+#[case::other_list("labels", "points.item.x", false)]
+#[case::other_column("labels", "v", false)]
+#[tokio::test]
+async fn test_merge_nested_cast_over_create_index(
+    #[case] dependency: &str,
+    #[case] cast: &str,
+    #[case] expect_conflict: bool,
+) {
+    let item = |data_type| Arc::new(Field::new("item", data_type, true));
+    let point = DataType::Struct(
+        vec![
+            Field::new("x", DataType::Int32, true),
+            Field::new("y", DataType::Int32, true),
+        ]
+        .into(),
+    );
+    let inner = DataType::Struct(
+        vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("c", DataType::Int32, true),
+        ]
+        .into(),
+    );
+    let outer = DataType::Struct(
+        vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("t", inner, true),
+        ]
+        .into(),
+    );
+    let vector = DataType::FixedSizeList(item(DataType::Float32), 4);
+    let nested_schema = lance_core::datatypes::Schema::try_from(&Schema::new(vec![
+        Field::new("labels", DataType::List(item(DataType::Int32)), true),
+        Field::new(
+            "large_labels",
+            DataType::LargeList(item(DataType::Int32)),
+            true,
+        ),
+        Field::new("multivector", DataType::List(item(vector)), true),
+        Field::new("points", DataType::List(item(point.clone())), true),
+        Field::new(
+            "large_points",
+            DataType::LargeList(item(point.clone())),
+            true,
+        ),
+        Field::new(
+            "fixed_points",
+            DataType::FixedSizeList(item(point), 2),
+            true,
+        ),
+        Field::new("s", outer, true),
+        Field::new("v", DataType::Int32, true),
+    ]))
+    .unwrap();
+    let flat = test_dataset(4, 2).await;
+    let dataset = CommitBuilder::new(Arc::new(flat.clone()))
+        .execute(Transaction::new_from_version(
+            flat.manifest.version,
+            Operation::Overwrite {
+                fragments: vec![],
+                schema: nested_schema,
+                config_upsert_values: None,
+                initial_bases: None,
+            },
+        ))
+        .await
+        .unwrap();
+    let dependency_id = dataset.schema().field(dependency).unwrap().id;
+    let cast_id = dataset.schema().field(cast).unwrap().id;
+
+    for new_field_id in [true, false] {
+        let mut merge_schema = dataset.schema().clone();
+        let cast_field = merge_schema.mut_field_by_id(cast_id).unwrap();
+        let wider = match cast_field.data_type() {
+            DataType::FixedSizeList(_, size) => {
+                DataType::FixedSizeList(item(DataType::Float64), size)
+            }
+            _ => DataType::Int64,
+        };
+        cast_field.logical_type = lance_core::datatypes::LogicalType::try_from(&wider).unwrap();
+        if new_field_id {
+            cast_field.id = dataset.manifest.max_field_id() + 1;
+        }
+        let merge_txn = Transaction::new_from_version(
+            dataset.manifest.version,
+            Operation::Merge {
+                fragments: vec![],
+                schema: merge_schema,
+                preserves_nullability: true,
+            },
+        );
+        let index = IndexMetadata {
+            uuid: Uuid::new_v4(),
+            name: "idx".to_string(),
+            fields: vec![dependency_id],
+            covering_fields: vec![],
+            dataset_version: dataset.manifest.version + 1,
+            fragment_bitmap: Some(RoaringBitmap::new()),
+            index_details: None,
+            index_version: 0,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
+        };
+        let create_index_txn = Transaction::new_from_version(
+            dataset.manifest.version,
+            Operation::CreateIndex {
+                new_indices: vec![index],
+                removed_indices: vec![],
+            },
+        );
+
+        let mut rebase = TransactionRebase::try_new(&dataset, merge_txn, None)
+            .await
+            .unwrap();
+        let result = rebase.check_txn(&create_index_txn, dataset.manifest.version + 1);
+        if expect_conflict {
+            assert!(
+                matches!(result, Err(Error::RetryableCommitConflict { .. })),
+                "new_field_id={new_field_id}: {result:?}"
+            );
+        } else {
+            assert!(result.is_ok(), "new_field_id={new_field_id}: {result:?}");
+        }
+    }
+}
+
 /// A merge replaces the schema, so it cannot be judged across a cleaned-up
 /// version: a field or an index added there would be dropped unseen. Merges
 /// over fragments were already refused. This one has none and only adds a

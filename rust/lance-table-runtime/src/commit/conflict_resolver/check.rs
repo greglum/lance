@@ -1116,6 +1116,9 @@ impl<'a> TransactionRebase<'a> {
             // id) would otherwise drop that index during manifest build,
             // bypassing the cast-on-indexed-column guard. One that retypes the
             // field in place would leave the index describing the old type.
+            // So would a cast of a field nested in it, such as the item of an
+            // indexed list: the list keeps its id and logical type, so the
+            // whole Arrow type is compared as well.
             Operation::CreateIndex { new_indices, .. } => {
                 let Operation::Merge { schema, .. } = &self.transaction.operation else {
                     return Err(wrong_operation_err(&self.transaction.operation));
@@ -1131,9 +1134,10 @@ impl<'a> TransactionRebase<'a> {
                         let Some(after) = schema.field_by_id(field_id) else {
                             return true;
                         };
-                        read_schema
-                            .field_by_id(field_id)
-                            .is_some_and(|before| after.logical_type != before.logical_type)
+                        read_schema.field_by_id(field_id).is_some_and(|before| {
+                            after.logical_type != before.logical_type
+                                || after.data_type() != before.data_type()
+                        })
                     };
                     if new_indices.iter().any(|index| {
                         !is_system_index(index)
