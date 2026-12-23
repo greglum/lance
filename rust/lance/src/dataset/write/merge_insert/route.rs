@@ -1030,6 +1030,58 @@ mod tests {
         }
     }
 
+    /// A source that names every column but only some fields of a struct still
+    /// leaves data in place, at any depth.
+    #[rstest]
+    #[case::struct_field(DataType::Struct(struct_fields(&["x"])))]
+    #[case::nested_struct_field(DataType::Struct(Fields::from(vec![
+        Field::new("x", DataType::Int32, true),
+        Field::new("y", DataType::Struct(struct_fields(&["p"])), true),
+    ])))]
+    fn test_rewrite_columns_with_partial_struct(#[case] partial: DataType) {
+        let target = lance_core::datatypes::Schema::try_from(&Schema::new(vec![
+            Field::new("key", DataType::UInt32, false),
+            Field::new(
+                "s",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("x", DataType::Int32, true),
+                    Field::new("y", DataType::Struct(struct_fields(&["p", "q"])), true),
+                ])),
+                true,
+            ),
+        ]))
+        .unwrap();
+        let source = Schema::new(vec![
+            Field::new("key", DataType::UInt32, false),
+            Field::new("s", partial, true),
+        ]);
+        let update = with_write_mode(update(), MergeInsertWriteMode::RewriteColumns);
+        validate_source(&update, &source, &target, ConcreteFileVersion::V2_1).unwrap();
+        let route = resolve(&update, &source, &target, &[]).unwrap();
+        assert_eq!(
+            route.engine,
+            legacy(
+                LegacyJoin::FullTable,
+                MergeInsertWriteStrategy::RewriteColumns
+            )
+        );
+
+        // Another blocker is still reported, without the claim that the source
+        // covers everything.
+        let delete = with_write_mode(
+            params(WhenMatched::Delete, false, WhenNotMatchedBySource::Keep),
+            MergeInsertWriteMode::RewriteColumns,
+        );
+        let message = validate_source(&delete, &source, &target, ConcreteFileVersion::V2_1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("when_matched must update")
+                && !message.contains("covers every dataset column"),
+            "{message}"
+        );
+    }
+
     #[rstest]
     #[case::insert(true, Some("[\"req\"]"))]
     #[case::update_only(false, None)]
