@@ -607,6 +607,38 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::legacy(ConcreteFileVersion::V1, true)]
+    #[case::v2_0(ConcreteFileVersion::V2_0, false)]
+    #[case::v2_1(ConcreteFileVersion::V2_1, false)]
+    #[case::v2_2(ConcreteFileVersion::V2_2, false)]
+    #[case::v2_3(ConcreteFileVersion::V2_3, false)]
+    fn only_legacy_files_take_a_partial_packed_struct(
+        #[case] version: ConcreteFileVersion,
+        #[case] accepted: bool,
+    ) {
+        let schema = |names: &[&str]| {
+            let children = names
+                .iter()
+                .map(|name| ArrowField::new(*name, DataType::Int64, true))
+                .collect();
+            let packed = ArrowField::new("w", DataType::Struct(children), true).with_metadata(
+                HashMap::from([("lance-encoding:packed".to_string(), "true".to_string())]),
+            );
+            Schema::try_from(&arrow_schema::Schema::new(vec![packed])).unwrap()
+        };
+        let table = schema(&["x", "y"]);
+        let partial = schema(&["x"]);
+
+        // As an append compares its input, then as a merge insert does.
+        let mut options = schema_compare_options(version);
+        options.allow_missing_if_nullable = true;
+        assert_eq!(partial.check_compatible(&table, &options).is_ok(), accepted);
+        let mut options = schema_compare_options(version);
+        options.allow_subschema = true;
+        assert_eq!(partial.check_compatible(&table, &options).is_ok(), accepted);
+    }
+
     #[test]
     fn shared_write_input_schema_validation_enforces_empty_and_system_column_policy() {
         let empty = Schema {
