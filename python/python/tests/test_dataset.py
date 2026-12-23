@@ -9220,6 +9220,192 @@ def test_merge_insert_partial_struct_allows_unmatched_null(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("write", ["append", "insert", "merge_update", "merge_upsert"])
+@pytest.mark.parametrize("stored", ["packed_struct", "map_value"])
+def test_write_rejects_partial_packed_struct_or_map(tmp_path, stored, write):
+    """A packed struct and a map are each stored whole, so no write can leave
+    out one of their fields."""
+    full = pa.struct([("x", pa.int64()), ("y", pa.int64())])
+    partial = pa.struct([("x", pa.int64())])
+    if stored == "packed_struct":
+        field = pa.field("w", full, metadata={"lance-encoding:packed": "true"})
+        value, patch, patch_type = {"x": 1, "y": 10}, {"x": 100}, partial
+        missing = "w.y"
+    else:
+        field = pa.field("w", pa.map_(pa.string(), full))
+        value, patch = [("k", {"x": 1, "y": 10})], [("k", {"x": 100})]
+        patch_type = pa.map_(pa.string(), partial)
+        missing = "w.entries.value.y"
+    schema = pa.schema([pa.field("id", pa.int64()), field])
+    initial = pa.table({"id": [1], "w": pa.array([value], field.type)}, schema=schema)
+    ds = lance.write_dataset(initial, tmp_path, data_storage_version="2.2")
+    # Only the merge update matches the stored row. Every other write adds a row.
+    source_id = 1 if write == "merge_update" else 2
+    source = pa.table(
+        {
+            "id": pa.array([source_id], pa.int64()),
+            "w": pa.array([patch], patch_type),
+        }
+    )
+
+    with pytest.raises(OSError, match=rf"missing=\[{re.escape(missing)}\]"):
+        if write == "append":
+            lance.write_dataset(source, tmp_path, mode="append")
+        elif write == "insert":
+            ds.insert(source)
+        else:
+            builder = ds.merge_insert("id").when_matched_update_all()
+            if write == "merge_upsert":
+                builder = builder.when_not_matched_insert_all()
+            builder.execute(source)
+
+    reopened = lance.dataset(tmp_path)
+    assert reopened.version == 1
+    assert reopened.to_table() == initial
+
+
+def test_merge_insert_partial_packed_struct_on_legacy_file(tmp_path):
+    """Legacy files store each field of a packed struct in its own column, so
+    a merge can still update some of them."""
+    full = pa.struct([("x", pa.int64()), ("y", pa.int64())])
+    field = pa.field("w", full, metadata={"lance-encoding:packed": "true"})
+    schema = pa.schema([pa.field("id", pa.int64()), field])
+    initial = pa.table(
+        {"id": [1, 2], "w": pa.array([{"x": 1, "y": 10}, {"x": 2, "y": 20}], full)},
+        schema=schema,
+    )
+    ds = lance.write_dataset(initial, tmp_path, data_storage_version="legacy")
+    source = pa.table(
+        {
+            "id": pa.array([1], pa.int64()),
+            "w": pa.array([{"x": 100}], pa.struct([("x", pa.int64())])),
+        }
+    )
+
+    ds.merge_insert("id").when_matched_update_all().execute(source)
+
+    assert lance.dataset(tmp_path).to_table().sort_by("id").to_pylist() == [
+        {"id": 1, "w": {"x": 100, "y": 10}},
+        {"id": 2, "w": {"x": 2, "y": 20}},
+    ]
+
+
+@pytest.mark.parametrize("indexed", [False, True], ids=["scan", "index"])
+def test_merge_insert_rewrite_columns_partial_struct(tmp_path, indexed):
+    """`write_mode("rewrite_columns")` accepts a source that names every column
+    but only some fields of a struct, and leaves the other fields in place."""
+    full = pa.struct([pa.field("x", pa.int64()), pa.field("y", pa.string(), False)])
+    partial = pa.struct([("x", pa.int64())])
+    initial = pa.table(
+        {
+            "id": [1, 2, 3],
+            "info": pa.array(
+                [{"x": 1, "y": "one"}, {"x": 2, "y": "two"}, None], type=full
+            ),
+        }
+    )
+    ds = lance.write_dataset(initial, tmp_path)
+    if indexed:
+        ds.create_scalar_index("id", "BTREE")
+    fragments_before = [f.fragment_id for f in ds.get_fragments()]
+
+    def patch(source):
+        return (
+            ds.merge_insert("id")
+            .when_matched_update_all()
+            .write_mode("rewrite_columns")
+            .execute(source)
+        )
+
+    updates = pa.table(
+        {"id": [1, 2], "info": pa.array([{"x": 10}, {"x": 20}], type=partial)}
+    )
+    assert patch(updates)["num_updated_rows"] == 2
+    assert [f.fragment_id for f in ds.get_fragments()] == fragments_before
+    assert ds.to_table().sort_by("id").column("info").to_pylist() == [
+        {"x": 10, "y": "one"},
+        {"x": 20, "y": "two"},
+        None,
+    ]
+
+    # A source that supplies the whole struct has nothing to skip.
+    whole = pa.table({"id": [1], "info": pa.array([{"x": 1, "y": "a"}], type=full)})
+    with pytest.raises(OSError, match="covers every dataset column"):
+        patch(whole)
+
+    # A matched row whose struct is null cannot take a patch that leaves out
+    # a field that must not be null.
+    null_row = pa.table({"id": [3], "info": pa.array([{"x": 30}], type=partial)})
+    version = ds.version
+    with pytest.raises(OSError, match="'info' is null with a partial struct"):
+        patch(null_row)
+    assert ds.latest_version == version
+
+
+@pytest.mark.parametrize("whole", ["packed_struct", "map", "packed_struct_order"])
+def test_merge_insert_rewrite_columns_partial_whole_field(tmp_path, whole):
+    """`write_mode("rewrite_columns")` still refuses a source that leaves out
+    part of a packed struct or of a map value, or that gives the fields of a
+    packed struct in another order, even beside a partial struct. Those are
+    stored whole."""
+    pair = pa.struct([("x", pa.int64()), ("y", pa.int64())])
+    half = pa.struct([("x", pa.int64())])
+    if whole == "map":
+        stored = pa.field("w", pa.map_(pa.string(), pair))
+        value = [("k", {"x": 1, "y": 10})]
+        patch = pa.array([[("k", {"x": 100})]], type=pa.map_(pa.string(), half))
+        error = r"missing=\[w\.entries\.value\.y\]"
+    else:
+        stored = pa.field("w", pair, metadata={"lance-encoding:packed": "true"})
+        value = {"x": 1, "y": 10}
+        if whole == "packed_struct":
+            patch = pa.array([{"x": 100}], type=half)
+            error = r"missing=\[w\.y\]"
+        else:
+            swapped = pa.struct([("y", pa.int64()), ("x", pa.int64())])
+            patch = pa.array([{"y": 200, "x": 100}], type=swapped)
+            error = "covers every dataset column"
+    initial = pa.table(
+        {
+            "id": [1],
+            "w": pa.array([value], type=stored.type),
+            "info": pa.array([{"x": 1, "y": 10}], type=pair),
+        },
+        schema=pa.schema([pa.field("id", pa.int64()), stored, pa.field("info", pair)]),
+    )
+    ds = lance.write_dataset(initial, tmp_path, data_storage_version="2.2")
+    source = pa.table(
+        {"id": [1], "w": patch, "info": pa.array([{"x": 100}], type=half)}
+    )
+    with pytest.raises(OSError, match=error):
+        (
+            ds.merge_insert("id")
+            .when_matched_update_all()
+            .write_mode("rewrite_columns")
+            .execute(source)
+        )
+    assert ds.latest_version == ds.version
+    assert ds.to_table().to_pylist() == initial.to_pylist()
+
+
+def test_merge_insert_rewrite_columns_partial_struct_key(tmp_path):
+    """A join key is matched, not written, so a source that names only part of
+    a struct key still has nothing to skip."""
+    pair = pa.struct([("x", pa.int64()), ("y", pa.int64())])
+    half = pa.struct([("x", pa.int64())])
+    initial = pa.table({"k": pa.array([{"x": 1, "y": 10}], type=pair), "v": [1]})
+    ds = lance.write_dataset(initial, tmp_path)
+    source = pa.table({"k": pa.array([{"x": 1}], type=half), "v": [2]})
+    with pytest.raises(OSError, match="covers every dataset column"):
+        (
+            ds.merge_insert("k")
+            .when_matched_update_all()
+            .write_mode("rewrite_columns")
+            .execute(source)
+        )
+    assert ds.latest_version == ds.version
+
+
 def test_merge_insert_defaults_to_pk_when_on_omitted(tmp_path):
     base_dir = tmp_path / "merge_insert_pk_default"
 
