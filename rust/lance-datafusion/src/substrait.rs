@@ -2495,6 +2495,59 @@ mod tests {
     }
 
     #[rstest]
+    #[case::float32(DataType::Float32, vec![0.1, 0.7], Some(vec![
+        ScalarValue::Float32(Some(0.1_f64 as f32)),
+        ScalarValue::Float32(Some(0.7_f64 as f32)),
+    ]))]
+    #[case::float32_infinity(DataType::Float32, vec![f64::INFINITY], Some(vec![
+        ScalarValue::Float32(Some(f32::INFINITY)),
+    ]))]
+    #[case::float32_overflow(DataType::Float32, vec![0.1, 1e300], None)]
+    #[case::float32_underflow(DataType::Float32, vec![1e-50], None)]
+    #[case::int64(DataType::Int64, vec![9_007_199_254_740_992.0], Some(vec![
+        ScalarValue::Int64(Some(1 << 53)),
+    ]))]
+    #[case::int64_fraction(DataType::Int64, vec![1.0, 1.5], None)]
+    #[case::int64_out_of_range(DataType::Int64, vec![9_223_372_036_854_775_808.0], None)]
+    #[case::int64_nan(DataType::Int64, vec![f64::NAN], None)]
+    #[case::uint8(DataType::UInt8, vec![255.0], Some(vec![ScalarValue::UInt8(Some(255))]))]
+    #[case::uint8_negative(DataType::UInt8, vec![-1.0], None)]
+    #[case::float64(DataType::Float64, vec![0.1], None)]
+    #[tokio::test]
+    async fn test_arrow_in_list_uses_column_type(
+        #[case] column_type: DataType,
+        #[case] values: Vec<f64>,
+        #[case] narrowed: Option<Vec<ScalarValue>>,
+    ) {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", column_type, true)]));
+        let in_list = |values: Vec<ScalarValue>| {
+            col("x").in_list(values.into_iter().map(lit).collect(), false)
+        };
+        let expr = in_list(
+            values
+                .into_iter()
+                .map(|value| ScalarValue::Float64(Some(value)))
+                .collect(),
+        );
+        let state = session_state();
+        let bytes = encode_substrait(expr.clone(), schema.clone(), &state).unwrap();
+
+        // Lance's own expressions keep the list as it was written.
+        let decoded = parse_substrait(&bytes, schema.clone(), &state)
+            .await
+            .unwrap();
+        assert_eq!(decoded, expr);
+
+        // PyArrow casts the value set to the column's type when every value fits.
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        envelope.version.as_mut().unwrap().producer = "Acero 26.0.1".into();
+        let decoded = parse_substrait(&envelope.encode_to_vec(), schema, &state)
+            .await
+            .unwrap();
+        assert_eq!(decoded, narrowed.map_or(expr, in_list));
+    }
+
+    #[rstest]
     #[case::mixed(vec![Some(1), None])]
     #[case::all_null(vec![None])]
     #[case::non_null(vec![Some(1)])]
