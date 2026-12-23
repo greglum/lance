@@ -2410,6 +2410,361 @@ mod tests {
         assert_eq!(scan.bounds, Some(([min, min], [max, max])));
     }
 
+    /// Probe, not part of the pull request. `stored_bbox_bounds` against the two
+    /// readers it replaced. On the text the writer emits it must return the
+    /// exact value. On other text it must accept and reject as they did.
+    #[test]
+    fn probe_stored_bbox_bounds_against_old_readers() {
+        const KEYS: [&str; 4] = ["minx", "miny", "maxx", "maxy"];
+        type Bounds = std::result::Result<[Option<f64>; 4], String>;
+
+        // The scan summary reader before the change.
+        fn old_bounds(encoded: &str) -> Bounds {
+            let bbox: serde_json::Value =
+                serde_json::from_str(encoded).map_err(|error| format!("invalid bbox: {error}"))?;
+            let mut coords = [None; 4];
+            for (key, coord) in KEYS.into_iter().zip(&mut coords) {
+                match bbox.get(key) {
+                    Some(serde_json::Value::Null) => {}
+                    Some(value) if value.is_number() => *coord = value.as_f64(),
+                    _ => return Err(format!("invalid bbox coordinate {key} in {encoded}")),
+                }
+            }
+            Ok(coords)
+        }
+        // What `read_rtree_scan_summary` does with the bounds it read.
+        fn scan(bounds: Bounds) -> String {
+            match bounds {
+                Err(_) => "corrupt".to_owned(),
+                Ok([Some(minx), Some(miny), Some(maxx), Some(maxy)]) => {
+                    let bounds = [minx, miny, maxx, maxy];
+                    if bounds.iter().any(|bound| !bound.is_finite()) || minx > maxx || miny > maxy {
+                        "corrupt".to_owned()
+                    } else {
+                        format!("bounds {:x?}", bounds.map(f64::to_bits))
+                    }
+                }
+                Ok(_) => "none".to_owned(),
+            }
+        }
+        // The search reader before the change. A bbox that cannot be read
+        // covers every query.
+        fn old_search(encoded: &str) -> String {
+            match serde_json::from_str::<BoundingBox>(encoded) {
+                Ok(bbox) => format!(
+                    "bbox {:x?}",
+                    [bbox.minx(), bbox.miny(), bbox.maxx(), bbox.maxy()].map(f64::to_bits)
+                ),
+                Err(_) => "world".to_owned(),
+            }
+        }
+        // The search reader now.
+        fn new_search(encoded: &str) -> String {
+            let metadata = HashMap::from([("bbox".to_owned(), encoded.to_owned())]);
+            let bbox = RTreeMetadata::stored_bbox(&metadata);
+            let bounds = [bbox.minx(), bbox.miny(), bbox.maxx(), bbox.maxy()];
+            if bounds.iter().all(|bound| bound.is_infinite()) {
+                "world".to_owned()
+            } else {
+                format!("bbox {:x?}", bounds.map(f64::to_bits))
+            }
+        }
+        fn kind(outcome: &str) -> &str {
+            outcome.split(' ').next().unwrap()
+        }
+        // The same number text in all four bounds.
+        fn all(text: &str) -> String {
+            format!(r#"{{"minx":{text},"miny":{text},"maxx":{text},"maxy":{text}}}"#)
+        }
+        // The writer, as in `RTreeMetadata::into_map`.
+        fn written(value: f64) -> String {
+            serde_json::json!(BoundingBox::from_bounds(value, value, value, value)).to_string()
+        }
+        fn spelled(text: &str, spelling: &str) -> bool {
+            let fields: HashMap<String, Box<RawValue>> = serde_json::from_str(text).unwrap();
+            KEYS.iter()
+                .all(|key| fields.get(*key).is_some_and(|raw| raw.get() == spelling))
+        }
+
+        // Every finding goes here, so that one run shows all of them.
+        let mut report: Vec<String> = Vec::new();
+
+        // 1. Text the writer emits for finite bounds, with its spelling.
+        let writer_forms = [
+            (1e-7, "1e-7"),
+            (1e21, "1e21"),
+            (5.0, "5.0"),
+            (-0.0, "-0.0"),
+            (0.0, "0.0"),
+            (f64::MAX, "1.7976931348623157e308"),
+            (5e-324, "5e-324"),
+            (-122.41941550000001, "-122.41941550000001"),
+            (94.60000000000001, "94.60000000000001"),
+        ];
+        for (value, spelling) in writer_forms {
+            let text = written(value);
+            if !spelled(&text, spelling) {
+                report.push(format!("writer: {spelling} is written as {text}"));
+            }
+            let bits = format!("{:x?}", [value; 4].map(f64::to_bits));
+            let (new_scan, new_bbox) = (scan(stored_bbox_bounds(&text)), new_search(&text));
+            if new_scan != format!("bounds {bits}") {
+                report.push(format!("writer: scan reads {text} as {new_scan}"));
+            }
+            if new_bbox != format!("bbox {bits}") {
+                report.push(format!("writer: search reads {text} as {new_bbox}"));
+            }
+            if kind(&scan(old_bounds(&text))) != "bounds" || kind(&old_search(&text)) != "bbox" {
+                report.push(format!("writer: an old reader rejected {text}"));
+            }
+        }
+
+        // 2. Text the writer emits for bounds that are not finite.
+        for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let text = written(value);
+            if !spelled(&text, "null") {
+                report.push(format!("writer: {value} is written as {text}"));
+            }
+            let outcomes = [
+                scan(old_bounds(&text)),
+                scan(stored_bbox_bounds(&text)),
+                old_search(&text),
+                new_search(&text),
+            ];
+            if outcomes != ["none", "none", "world", "world"] {
+                report.push(format!("writer: {text} is read as {outcomes:?}"));
+            }
+        }
+
+        // 3. A sweep of written values: whole bit patterns and coordinates.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let (mut new_inexact, mut old_inexact) = (0_u32, 0_u32);
+        for step in 0..200_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let value = if step % 2 == 0 {
+                f64::from_bits(state)
+            } else {
+                (state >> 11) as f64 / (1_u64 << 53) as f64 * 360.0 - 180.0
+            };
+            if !value.is_finite() {
+                continue;
+            }
+            let text = written(value);
+            let exact = |bounds: Bounds| {
+                bounds.is_ok_and(|bounds| {
+                    bounds
+                        .iter()
+                        .all(|bound| bound.map(f64::to_bits) == Some(value.to_bits()))
+                })
+            };
+            new_inexact += u32::from(!exact(stored_bbox_bounds(&text)));
+            old_inexact += u32::from(!exact(old_bounds(&text)));
+        }
+        if new_inexact != 0 {
+            report.push(format!(
+                "sweep: the new reader was inexact on {new_inexact} values"
+            ));
+        }
+        if old_inexact == 0 {
+            report.push("sweep: the old reader was exact, so this probe sees no fault".to_owned());
+        }
+
+        // 4. Other text. The bits are the correctly rounded value of a number
+        // that both readers must accept. `rounds` marks a number the old
+        // readers were allowed to round differently.
+        let plain = r#"{"minx":1.0,"miny":1.0,"maxx":2.0,"maxy":2.0}"#;
+        let forms: Vec<(&str, String, Option<u64>, bool)> = vec![
+            ("plain", plain.to_owned(), None, false),
+            (
+                "one null",
+                r#"{"minx":null,"miny":1.0,"maxx":2.0,"maxy":3.0}"#.to_owned(),
+                None,
+                false,
+            ),
+            (
+                "missing key",
+                r#"{"minx":1.0,"miny":1.0,"maxx":2.0}"#.to_owned(),
+                None,
+                false,
+            ),
+            ("empty object", "{}".to_owned(), None, false),
+            ("string", all(r#""1.0""#), None, false),
+            ("true", all("true"), None, false),
+            ("false", all("false"), None, false),
+            ("array value", all("[1.0]"), None, false),
+            ("object value", all("{}"), None, false),
+            ("top array", "[1.0,1.0,2.0,2.0]".to_owned(), None, false),
+            ("top null", "null".to_owned(), None, false),
+            ("top number", "1.0".to_owned(), None, false),
+            ("empty", String::new(), None, false),
+            ("not json", "not json".to_owned(), None, false),
+            (
+                "truncated",
+                r#"{"minx":1.0,"miny":1.0,"maxx":2.0,"maxy":"#.to_owned(),
+                None,
+                false,
+            ),
+            ("trailing text", format!("{plain} x"), None, false),
+            (
+                "spaces",
+                r#" { "minx" : 1.0 , "miny" : 1.0 , "maxx" : 2.0 , "maxy" : 2.0 } "#.to_owned(),
+                None,
+                false,
+            ),
+            (
+                "newlines",
+                "{\n\"minx\":\t1.0\n,\"miny\":1.0,\"maxx\":2.0,\"maxy\":2.0}".to_owned(),
+                None,
+                false,
+            ),
+            (
+                "escaped key",
+                r#"{"min\u0078":1.0,"miny":1.0,"maxx":2.0,"maxy":2.0}"#.to_owned(),
+                None,
+                false,
+            ),
+            (
+                "extra key",
+                r#"{"minx":1.0,"miny":1.0,"maxx":2.0,"maxy":2.0,"minz":0.0}"#.to_owned(),
+                None,
+                false,
+            ),
+            (
+                "duplicate key",
+                r#"{"minx":1.0,"minx":1.5,"miny":1.0,"maxx":2.0,"maxy":2.0}"#.to_owned(),
+                None,
+                false,
+            ),
+            (
+                "min over max",
+                r#"{"minx":2.0,"miny":2.0,"maxx":1.0,"maxy":1.0}"#.to_owned(),
+                None,
+                false,
+            ),
+            ("integer", all("5"), Some(0x4014_0000_0000_0000), false),
+            ("zero", all("0"), Some(0), false),
+            (
+                "negative zero integer",
+                all("-0"),
+                Some(0x8000_0000_0000_0000),
+                false,
+            ),
+            (
+                "upper exponent",
+                all("1E5"),
+                Some(0x40f8_6a00_0000_0000),
+                false,
+            ),
+            (
+                "plus exponent",
+                all("1e+5"),
+                Some(0x40f8_6a00_0000_0000),
+                false,
+            ),
+            (
+                "fraction and exponent",
+                all("1.5e-3"),
+                Some(0x3f58_9374_bc6a_7efa),
+                false,
+            ),
+            ("underflow", all("1e-999"), Some(0), false),
+            (
+                "u64 max",
+                all("18446744073709551615"),
+                Some(0x43f0_0000_0000_0000),
+                false,
+            ),
+            (
+                "past u64",
+                all("18446744073709551616"),
+                Some(0x43f0_0000_0000_0000),
+                true,
+            ),
+            (
+                "2^53 + 1",
+                all("9007199254740993"),
+                Some(0x4340_0000_0000_0000),
+                false,
+            ),
+            (
+                "i64 min",
+                all("-9223372036854775808"),
+                Some(0xc3e0_0000_0000_0000),
+                false,
+            ),
+            (
+                "past i64",
+                all("-9223372036854775809"),
+                Some(0xc3e0_0000_0000_0000),
+                true,
+            ),
+            (
+                "30 digits",
+                all("123456789012345678901234567890"),
+                Some(0x45f8_ee90_ff6c_373e),
+                true,
+            ),
+            (
+                "long fraction",
+                all("0.1000000000000000055511151231257827"),
+                Some(0x3fb9_9999_9999_999a),
+                true,
+            ),
+            ("too large", all("1e999"), None, false),
+            ("too large, negative", all("-1e999"), None, false),
+            ("just over f64::MAX", all("1.8e308"), None, false),
+            ("leading zero", all("01"), None, false),
+            ("no fraction digits", all("1."), None, false),
+            ("no integer digits", all(".5"), None, false),
+            ("plus sign", all("+1"), None, false),
+            ("NaN", all("NaN"), None, false),
+            ("Infinity", all("Infinity"), None, false),
+            ("-Infinity", all("-Infinity"), None, false),
+            ("hex", all("0x10"), None, false),
+            ("no exponent digits", all("1e"), None, false),
+            ("minus only", all("-"), None, false),
+        ];
+        for (name, text, bits, rounds) in &forms {
+            let (old_scan, new_scan) = (scan(old_bounds(text)), scan(stored_bbox_bounds(text)));
+            let (old_bbox, new_bbox) = (old_search(text), new_search(text));
+            if kind(&old_scan) != kind(&new_scan) {
+                report.push(format!(
+                    "{name}: scan {} became {}",
+                    kind(&old_scan),
+                    kind(&new_scan)
+                ));
+            } else if old_scan != new_scan && !rounds {
+                report.push(format!("{name}: scan {old_scan} became {new_scan}"));
+            }
+            if kind(&old_bbox) != kind(&new_bbox) {
+                report.push(format!(
+                    "{name}: search {} became {}",
+                    kind(&old_bbox),
+                    kind(&new_bbox)
+                ));
+            } else if old_bbox != new_bbox && !rounds {
+                report.push(format!("{name}: search {old_bbox} became {new_bbox}"));
+            }
+            if let Some(bits) = bits {
+                let bits = format!("{:x?}", [*bits; 4]);
+                if new_scan != format!("bounds {bits}") || new_bbox != format!("bbox {bits}") {
+                    report.push(format!("{name}: read as {new_scan} and {new_bbox}"));
+                }
+            }
+        }
+
+        // The writer emits neither of these: it writes one object with each
+        // key once. Both are text that only the old search reader treated
+        // differently from the old scan reader.
+        let expected = [
+            "top array: search bbox became world",
+            "duplicate key: search world became bbox",
+        ];
+        assert_eq!(report, expected);
+    }
+
     #[rstest::rstest]
     #[case::unmapped_rows("none", "rows")]
     #[case::sync_rows("sync", "rows")]
