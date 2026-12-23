@@ -276,6 +276,20 @@ def _sample_saved_scan(
     n = operator.index(n)
     if n < 0:
         raise ValueError("Sample larger than population or is negative")
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    if (
+        columns is not None
+        and defaults.get("columns") is not None
+        and type(dataset) is lance.LanceDataset
+    ):
+        # Explicit columns replace the saved ones, but ScannerBuilder.columns keeps
+        # a saved list beside an explicit dict and cannot apply a saved dict, and
+        # the scan fails either way. Scan a copy without the saved columns. A
+        # subclass is not copied, because LanceDataset.__copy__ drops its overrides.
+        dataset = copy.copy(dataset)
+        dataset._default_scan_options = {
+            key: value for key, value in defaults.items() if key != "columns"
+        }
     scanner = dataset.scanner(columns=columns)
     if n == 0:
         return scanner.projected_schema.empty_table()
