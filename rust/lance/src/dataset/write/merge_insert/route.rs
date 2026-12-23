@@ -473,11 +473,17 @@ fn rewrite_columns_blockers(
     target_schema: &lance_core::datatypes::Schema,
 ) -> Vec<&'static str> {
     let mut blockers = Vec::new();
-    if !target_schema
-        .fields
-        .iter()
-        .any(|field| source.column_with_name(&field.name).is_none())
-    {
+    // A struct the source names only some fields of leaves the others stored
+    // where they are, so it skips data just as an omitted column does. A join
+    // key is matched, not written.
+    let skips_data = target_schema.fields.iter().any(|field| {
+        source
+            .column_with_name(&field.name)
+            .is_none_or(|(_, supplied)| {
+                !params.on.contains(&field.name) && omits_struct_field(supplied, field)
+            })
+    });
+    if !skips_data {
         blockers.push("the source covers every dataset column, so there is nothing to skip");
     }
     // A source of nothing but the join key has no new column values to
@@ -511,6 +517,24 @@ fn rewrite_columns_blockers(
         );
     }
     blockers
+}
+
+/// Whether `source` leaves out a field of the struct `target`, at any depth.
+///
+/// Follows what the column patch treats as a partial struct: a blob is written
+/// whole, and so is a list or a map.
+fn omits_struct_field(source: &arrow_schema::Field, target: &lance_core::datatypes::Field) -> bool {
+    let arrow_schema::DataType::Struct(source_children) = source.data_type() else {
+        return false;
+    };
+    if !target.logical_type.is_struct() || target.is_blob() || target.is_blob_v2() {
+        return false;
+    }
+    target.children.iter().any(|child| {
+        source_children
+            .find(&child.name)
+            .is_none_or(|(_, source_child)| omits_struct_field(source_child, child))
+    })
 }
 
 fn updates_matched(params: &MergeInsertParams) -> bool {
@@ -1028,6 +1052,58 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    /// A source that names every column but only some fields of a struct still
+    /// leaves data in place, at any depth.
+    #[rstest]
+    #[case::struct_field(DataType::Struct(struct_fields(&["x"])))]
+    #[case::nested_struct_field(DataType::Struct(Fields::from(vec![
+        Field::new("x", DataType::Int32, true),
+        Field::new("y", DataType::Struct(struct_fields(&["p"])), true),
+    ])))]
+    fn test_rewrite_columns_with_partial_struct(#[case] partial: DataType) {
+        let target = lance_core::datatypes::Schema::try_from(&Schema::new(vec![
+            Field::new("key", DataType::UInt32, false),
+            Field::new(
+                "s",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("x", DataType::Int32, true),
+                    Field::new("y", DataType::Struct(struct_fields(&["p", "q"])), true),
+                ])),
+                true,
+            ),
+        ]))
+        .unwrap();
+        let source = Schema::new(vec![
+            Field::new("key", DataType::UInt32, false),
+            Field::new("s", partial, true),
+        ]);
+        let update = with_write_mode(update(), MergeInsertWriteMode::RewriteColumns);
+        validate_source(&update, &source, &target, ConcreteFileVersion::V2_1).unwrap();
+        let route = resolve(&update, &source, &target, &[]).unwrap();
+        assert_eq!(
+            route.engine,
+            legacy(
+                LegacyJoin::FullTable,
+                MergeInsertWriteStrategy::RewriteColumns
+            )
+        );
+
+        // Another blocker is still reported, without the claim that the source
+        // covers everything.
+        let delete = with_write_mode(
+            params(WhenMatched::Delete, false, WhenNotMatchedBySource::Keep),
+            MergeInsertWriteMode::RewriteColumns,
+        );
+        let message = validate_source(&delete, &source, &target, ConcreteFileVersion::V2_1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("when_matched must update")
+                && !message.contains("covers every dataset column"),
+            "{message}"
+        );
     }
 
     #[rstest]

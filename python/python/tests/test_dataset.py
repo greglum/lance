@@ -9142,6 +9142,56 @@ def test_merge_insert_partial_struct_allows_unmatched_null(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("indexed", [False, True], ids=["scan", "index"])
+def test_merge_insert_rewrite_columns_partial_struct(tmp_path, indexed):
+    """`write_mode("rewrite_columns")` accepts a source that names every column
+    but only some fields of a struct, and leaves the other fields in place."""
+    full = pa.struct([pa.field("x", pa.int64()), pa.field("y", pa.string(), False)])
+    partial = pa.struct([("x", pa.int64())])
+    initial = pa.table(
+        {
+            "id": [1, 2, 3],
+            "info": pa.array(
+                [{"x": 1, "y": "one"}, {"x": 2, "y": "two"}, None], type=full
+            ),
+        }
+    )
+    ds = lance.write_dataset(initial, tmp_path)
+    if indexed:
+        ds.create_scalar_index("id", "BTREE")
+    fragments_before = [f.fragment_id for f in ds.get_fragments()]
+
+    def patch(source):
+        return (
+            ds.merge_insert("id")
+            .when_matched_update_all()
+            .write_mode("rewrite_columns")
+            .execute(source)
+        )
+
+    updates = pa.table(
+        {"id": [1, 2], "info": pa.array([{"x": 10}, {"x": 20}], type=partial)}
+    )
+    assert patch(updates)["num_updated_rows"] == 2
+    assert [f.fragment_id for f in ds.get_fragments()] == fragments_before
+    assert ds.to_table().sort_by("id").column("info").to_pylist() == [
+        {"x": 10, "y": "one"},
+        {"x": 20, "y": "two"},
+        None,
+    ]
+
+    # A source that supplies the whole struct has nothing to skip.
+    whole = pa.table({"id": [1], "info": pa.array([{"x": 1, "y": "a"}], type=full)})
+    with pytest.raises(OSError, match="covers every dataset column"):
+        patch(whole)
+
+    # A matched row whose struct is null cannot take a patch that leaves out
+    # a field that must not be null.
+    null_row = pa.table({"id": [3], "info": pa.array([{"x": 30}], type=partial)})
+    with pytest.raises(OSError, match="'info' is null with a partial struct"):
+        patch(null_row)
+
+
 def test_merge_insert_defaults_to_pk_when_on_omitted(tmp_path):
     base_dir = tmp_path / "merge_insert_pk_default"
 
