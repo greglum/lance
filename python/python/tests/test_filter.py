@@ -985,7 +985,8 @@ def test_pyarrow_filter_rejects_dictionary_isin_and_if_else(tmp_path: Path, expr
         pytest.param(~(pc.field("s", "score") <= 1.0), id="struct_field"),
         pytest.param(pc.scalar(float("nan")) > 1.0, id="literal"),
         pytest.param(
-            pc.struct_field(pc.scalar(pa.scalar({"x": float("nan")})), "x") > 1.0,
+            pc.struct_field(pc.scalar(pa.scalar({"x": float("nan")})), "x")
+            > pc.struct_field(pc.scalar(pa.scalar({"x": 1.0})), "x"),
             id="struct_literal",
         ),
     ],
