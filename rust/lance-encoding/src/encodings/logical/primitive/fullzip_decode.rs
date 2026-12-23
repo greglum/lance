@@ -4004,6 +4004,19 @@ pub(super) mod tests {
         assert_eq!(decoded_array.as_ref(), &sample);
     }
 
+    #[test]
+    fn scratch_stress_hidden_capacity() {
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                scope.spawn(move || {
+                    for _ in 0..500 {
+                        test_fullzip_custom_slice_releases_hidden_capacity(true, thread % 2 == 0);
+                    }
+                });
+            }
+        });
+    }
+
     // A slice of a much larger read must not keep that read alive, whether or not the
     // reader registered the allocation: the registered extent shows the waste.
     #[rstest]
@@ -4013,6 +4026,7 @@ pub(super) mod tests {
     ) {
         let backing = Arc::new(OffsetBacking::new(&[7_u8; 8192], 64 * 1024 * 1024, 0));
         let owner = Arc::downgrade(&backing);
+        let start = backing.bytes[backing.start..].as_ptr() as usize;
         let bytes = bytes::Bytes::from_owner(SharedBacking::new(backing, registered));
         let alias = shared_bytes.then(|| bytes.clone());
         // The I/O layer slices Bytes before LanceBuffer wraps it in Arrow.
@@ -4042,6 +4056,10 @@ pub(super) mod tests {
             &[7_u8; 4096]
         );
         let retains_hidden_capacity = owner.upgrade().is_some();
+        if std::env::var_os("PROBE_EXTENT").is_some() && registered && !retains_hidden_capacity {
+            let left = lance_core::utils::allocation_extent::extent_containing(start as *const u8);
+            assert_eq!(left, None, "the registration outlived the memory");
+        }
         drop(decoded);
         assert!(owner.upgrade().is_none());
         assert!(
