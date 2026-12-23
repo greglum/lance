@@ -2349,6 +2349,45 @@ mod tests {
         );
     }
 
+    /// serde_json can parse a stored bound to the float next to the one that was
+    /// written. A total bbox read back one step too small made a search skip
+    /// the rows on its edge after a reload.
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_search_edge_rows_after_reload() {
+        // serde_json parses each of these to its neighbour nearer zero unless
+        // its `float_roundtrip` feature is on.
+        let (min, max) = (-122.41941550000001, 94.60000000000001);
+        let mut builder = PointBuilder::new(PointType::new(Dimension::XY, Default::default()));
+        for edge in [min, 1.0, max] {
+            builder.push_point(Some(&geo_types::point!(x: edge, y: edge)));
+        }
+        let points = builder.finish();
+
+        let (index, store, _tmpdir) = train_index(&points, Some(4)).await;
+
+        for (row, edge) in [(0, min), (2, max)] {
+            let query = BoundingBox::new_with_coords(&[coord! { x: edge, y: edge }]);
+            let mut expected = RowAddrTreeMap::new();
+            expected.insert(row);
+            assert_eq!(
+                index
+                    .search_bbox(query, &NoOpMetricsCollector)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+
+        let bbox = index.metadata.bbox;
+        assert_eq!(
+            [bbox.minx(), bbox.miny(), bbox.maxx(), bbox.maxy()].map(f64::to_bits),
+            [min, min, max, max].map(f64::to_bits)
+        );
+        let scan = read_rtree_scan_summary(store.as_ref()).await.unwrap();
+        assert_eq!(scan.bounds, Some(([min, min], [max, max])));
+    }
+
     #[rstest::rstest]
     #[case::unmapped_rows("none", "rows")]
     #[case::sync_rows("sync", "rows")]
