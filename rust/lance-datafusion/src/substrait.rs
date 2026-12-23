@@ -11,7 +11,8 @@ use datafusion::{
         string_agg::StringAgg,
     },
     logical_expr::{
-        BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, ScalarUDF, expr::ScalarFunction,
+        BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, ScalarUDF,
+        expr::{InList, ScalarFunction},
         registry::FunctionRegistry,
     },
 };
@@ -1419,15 +1420,12 @@ fn narrow_is_in_value(value: &ScalarValue, column_type: &DataType) -> Option<Sca
 /// Compare each PyArrow `is_in` value set in the type of its column.
 ///
 /// PyArrow writes `is_in` as a column, or a struct field of one, and a list of
-/// literals in the value set's type, with no cast. Left alone, a `float32` or integer column is widened to
-/// `float64` to meet a float list, so `0.1` misses the `float32` nearest to it
-/// and an integer above 2^53 matches its neighbors. PyArrow itself casts the
-/// value set to the column's type. Do the same when every value fits that type,
-/// and leave the list as it is otherwise.
+/// literals in the value set's type, with no cast. Left alone, a `float32` or
+/// integer column is widened to `float64` to meet a float list, so `0.1` misses
+/// the `float32` nearest to it and an integer above 2^53 matches its neighbors.
+/// PyArrow itself casts the value set to the column's type. Do the same when
+/// every value fits that type, and leave the list as it is otherwise.
 fn narrow_is_in_lists(filter: Expr, schema: &ArrowSchema) -> datafusion_common::Result<Expr> {
-    use datafusion::logical_expr::expr::InList;
-    use datafusion_common::tree_node::{Transformed, TreeNode};
-
     filter
         .transform(|expr| {
             let Expr::InList(InList {
