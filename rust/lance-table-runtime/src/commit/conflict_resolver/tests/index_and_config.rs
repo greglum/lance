@@ -1410,6 +1410,96 @@ async fn test_a_legacy_index_build_over_a_column_an_action_set_rewrote(
     .await;
 }
 
+/// A cleaned-up version can also hide a change to a column a new index is
+/// built on, which would leave the index attached to a field that is gone or
+/// holds another type. `create_index_txn` indexes field 0, `a: Int32`.
+#[rstest::rstest]
+#[case::renamed(&[(0, "renamed", DataType::Int32), (1, "b", DataType::Int32)], false)]
+#[case::other_field_dropped(&[(0, "a", DataType::Int32)], false)]
+#[case::dropped(&[(1, "b", DataType::Int32)], true)]
+#[case::retyped(&[(0, "a", DataType::Int64), (1, "b", DataType::Int32)], true)]
+#[tokio::test]
+async fn test_create_index_over_missing_versions_checks_indexed_fields(
+    #[case] latest_fields: &[(i32, &str, DataType)],
+    #[case] expected_conflict: bool,
+) {
+    let dataset = test_dataset(4, 2).await;
+    let version = dataset.manifest.version;
+    let mut latest_schema = dataset.schema().clone();
+    latest_schema.fields = latest_fields
+        .iter()
+        .map(|(id, name, data_type)| {
+            let mut field =
+                lance_core::datatypes::Field::new_arrow(name, data_type.clone(), true).unwrap();
+            field.id = *id;
+            field
+        })
+        .collect();
+
+    let mut rebase = TransactionRebase::try_new(&dataset, create_index_txn([0, 1]), None)
+        .await
+        .unwrap();
+    let result = rebase.check_missing_versions(
+        &[version + 1],
+        version + 2,
+        dataset.schema(),
+        &latest_schema,
+    );
+
+    if expected_conflict {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, Error::RetryableCommitConflict { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("schema changes"), "{error}");
+    } else {
+        result.unwrap();
+    }
+}
+
+/// A MemWAL index commit conflicts with every `Merge` it can see, so one that
+/// crosses a gap is refused when the schema is no longer the one it read. An
+/// index on `a` would still commit after `b` is dropped.
+#[rstest::rstest]
+#[case::schema_unchanged(false)]
+#[case::other_field_dropped(true)]
+#[tokio::test]
+async fn test_mem_wal_index_over_missing_versions_checks_the_schema(#[case] drop_b: bool) {
+    let dataset = test_dataset(4, 2).await;
+    let version = dataset.manifest.version;
+    let mut latest_schema = dataset.schema().clone();
+    if drop_b {
+        latest_schema.fields.truncate(1);
+    }
+    let mut transaction = create_index_txn([0, 1]);
+    let Operation::CreateIndex { new_indices, .. } = &mut transaction.operation else {
+        unreachable!()
+    };
+    new_indices[0].name = MEM_WAL_INDEX_NAME.to_string();
+
+    let mut rebase = TransactionRebase::try_new(&dataset, transaction, None)
+        .await
+        .unwrap();
+    let result = rebase.check_missing_versions(
+        &[version + 1],
+        version + 2,
+        dataset.schema(),
+        &latest_schema,
+    );
+
+    if drop_b {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, Error::RetryableCommitConflict { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("schema changes"), "{error}");
+    } else {
+        result.unwrap();
+    }
+}
+
 /// Commit each transaction in turn on top of `dataset`, each read at the
 /// version before it. Returns the latest dataset.
 async fn commit_each(dataset: &Table, transactions: Vec<fn(u64) -> Transaction>) -> Table {
