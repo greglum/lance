@@ -41,11 +41,28 @@ enum Term<'a> {
     Other,
 }
 
+/// Prepare the `IN` lists of a predicate for DataFusion's simplifier, which
+/// would otherwise change the rows it matches.
+///
+/// `expr` must be type-coerced, because list items are compared as values.
+pub fn protect_memberships(
+    expr: Expr,
+    schema: &DFSchema,
+    simplify: &impl Fn(Expr) -> Result<Expr>,
+) -> Result<Expr> {
+    // Group compatible memberships before DataFusion shortens small IN lists
+    // to equality/OR expressions and loses their set structure.
+    let expr = simplify_membership_regions(expr, simplify)?;
+    // DataFusion's rules for memberships left side by side lose NULLs and
+    // compare list items that are columns by name.
+    preserve_membership_semantics(expr, schema, simplify)
+}
+
 /// Group separated memberships within each AND/OR region before simplification.
 ///
 /// Replacements are applied together: moving one column's predicates must not
 /// expose an unsafe group on another column to DataFusion's set algebra.
-pub fn simplify_membership_regions(
+fn simplify_membership_regions(
     mut expr: Expr,
     simplify: &impl Fn(Expr) -> Result<Expr>,
 ) -> Result<Expr> {
@@ -63,25 +80,32 @@ pub fn simplify_membership_regions(
 /// * Items that are not plain values only match when spelled the same, so
 ///   `x IN (a) AND x IN (b)` is never true, even in rows where `a = b`.
 ///
+/// The same happens to `(x = 1 OR x = 2) AND (x = 3 OR x = 4)`, because DataFusion
+/// first turns each OR into a list.
+///
 /// This pass combines the lists itself, so that no pair the rules mishandle is
 /// left for the simplifier.
-pub fn preserve_membership_semantics(
+fn preserve_membership_semantics(
     expr: Expr,
     schema: &DFSchema,
     simplify: &impl Fn(Expr) -> Result<Expr>,
 ) -> Result<Expr> {
-    let mut lists = 0;
+    // A pair takes an AND or OR over two lists, and each of those is an `IN` or
+    // an AND/OR chain that the simplifier turns into one.
+    let mut nodes = 0;
     expr.apply(|node| {
-        if matches!(node, Expr::InList(_)) {
-            lists += 1;
+        if matches!(node, Expr::InList(_))
+            || matches!(node, Expr::BinaryExpr(binary) if matches!(binary.op, Operator::And | Operator::Or))
+        {
+            nodes += 1;
         }
-        Ok(if lists > 1 {
+        Ok(if nodes > 2 {
             TreeNodeRecursion::Stop
         } else {
             TreeNodeRecursion::Continue
         })
     })?;
-    if lists < 2 {
+    if nodes < 3 {
         return Ok(expr);
     }
     // The simplifier pushes NOT down before it applies the set rules, so do the
@@ -96,34 +120,65 @@ fn binary(left: Expr, op: Operator, right: Expr) -> Expr {
     Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right)))
 }
 
+/// Push NOT down like the simplifier does, which also reads `p = FALSE` as `NOT p`.
 fn push_down_not(mut expr: Expr) -> Result<Transformed<Expr>> {
-    while let Expr::Not(inner) = expr {
-        match *inner {
-            Expr::Not(inner) => expr = *inner,
-            Expr::InList(mut list) => {
-                list.negated = !list.negated;
-                return Ok(Transformed::yes(Expr::InList(list)));
-            }
+    loop {
+        expr = match expr {
+            Expr::Not(inner) => match *inner {
+                Expr::Not(inner) => *inner,
+                Expr::InList(mut list) => {
+                    list.negated = !list.negated;
+                    return Ok(Transformed::yes(Expr::InList(list)));
+                }
+                Expr::BinaryExpr(BinaryExpr {
+                    left,
+                    op: op @ (Operator::And | Operator::Or),
+                    right,
+                }) => {
+                    let op = if op == Operator::And {
+                        Operator::Or
+                    } else {
+                        Operator::And
+                    };
+                    return Ok(Transformed::yes(binary(
+                        Expr::Not(left),
+                        op,
+                        Expr::Not(right),
+                    )));
+                }
+                Expr::BinaryExpr(BinaryExpr {
+                    left,
+                    op: op @ (Operator::Eq | Operator::NotEq),
+                    right,
+                }) => {
+                    let op = if op == Operator::Eq {
+                        Operator::NotEq
+                    } else {
+                        Operator::Eq
+                    };
+                    binary(*left, op, *right)
+                }
+                other => return Ok(Transformed::no(Expr::Not(Box::new(other)))),
+            },
             Expr::BinaryExpr(BinaryExpr {
                 left,
-                op: op @ (Operator::And | Operator::Or),
+                op: op @ (Operator::Eq | Operator::NotEq),
                 right,
-            }) => {
-                let op = if op == Operator::And {
-                    Operator::Or
-                } else {
-                    Operator::And
-                };
-                return Ok(Transformed::yes(binary(
-                    Expr::Not(left),
-                    op,
-                    Expr::Not(right),
-                )));
-            }
-            other => return Ok(Transformed::no(Expr::Not(Box::new(other)))),
+            }) => match *right {
+                Expr::Literal(ScalarValue::Boolean(Some(value)), _)
+                    if !matches!(*left, Expr::Column(_)) =>
+                {
+                    if value == (op == Operator::Eq) {
+                        *left
+                    } else {
+                        Expr::Not(left)
+                    }
+                }
+                right => return Ok(Transformed::yes(binary(*left, op, right))),
+            },
+            other => return Ok(Transformed::yes(other)),
         }
     }
-    Ok(Transformed::yes(expr))
 }
 
 /// Fold an expression over constants, or return it unchanged.
@@ -177,6 +232,88 @@ fn split_list(list: InList) -> Expr {
     split.unwrap_or_else(|| Expr::InList(InList::new(expr, Vec::new(), negated)))
 }
 
+/// The lists on both sides of `left op right` when a DataFusion rule would
+/// intersect them or subtract one from the other.
+fn set_rule_lists(left: &Expr, op: Operator, right: &Expr) -> Result<Option<(InList, InList)>> {
+    // The other combinations are unions, which DataFusion gets right.
+    let (left_negated, right_negated, left, right) = if op == Operator::Or {
+        (
+            true,
+            true,
+            union_list(left, true)?,
+            union_list(right, true)?,
+        )
+    } else {
+        // Read a long chain of `NOT IN` only when there is an `IN` beside it.
+        match (union_list(left, false)?, union_list(right, false)?) {
+            (None, Some(list)) => (true, false, union_list(left, true)?, Some(list)),
+            (Some(list), None) => (false, true, Some(list), union_list(right, true)?),
+            (left, right) => (false, false, left, right),
+        }
+    };
+    let (Some((expr, left)), Some((right_expr, right))) = (left, right) else {
+        return Ok(None);
+    };
+    if expr != right_expr || expr.is_volatile() {
+        return Ok(None);
+    }
+    let list =
+        |items: Vec<&[Expr]>, negated| InList::new(Box::new(expr.clone()), items.concat(), negated);
+    let (left, right) = (list(left, left_negated), list(right, right_negated));
+    Ok((!left.list.is_empty() && !right.list.is_empty()).then_some((left, right)))
+}
+
+/// The tested expression and the items of the one `IN` list that DataFusion makes
+/// of `x IN (..) OR x IN (..)`, where `x = 1` counts as a list too. With `negated`,
+/// of the one `NOT IN` list it makes of `x NOT IN (..) AND x NOT IN (..)`.
+fn union_list(expr: &Expr, negated: bool) -> Result<Option<(&Expr, Vec<&[Expr]>)>> {
+    let join = if negated { Operator::And } else { Operator::Or };
+    let is_chain = matches!(expr, Expr::BinaryExpr(binary) if binary.op == join);
+    let mut tested = None;
+    let mut items = Vec::new();
+    let mut pending = vec![expr];
+    while let Some(term) = pending.pop() {
+        let (term_tested, term_items) = match term {
+            Expr::BinaryExpr(binary) if binary.op == join => {
+                pending.push(&binary.left);
+                pending.push(&binary.right);
+                continue;
+            }
+            Expr::InList(list) if list.negated == negated => {
+                (list.expr.as_ref(), list.list.as_slice())
+            }
+            Expr::BinaryExpr(binary) if binary.op == Operator::Eq && is_chain && !negated => {
+                let (column, value) = if is_column(&binary.left) {
+                    (&binary.left, &binary.right)
+                } else {
+                    (&binary.right, &binary.left)
+                };
+                if !is_column(column) || has_column(value)? {
+                    return Ok(None);
+                }
+                (column.as_ref(), std::slice::from_ref(value.as_ref()))
+            }
+            _ => return Ok(None),
+        };
+        if *tested.get_or_insert(term_tested) != term_tested {
+            return Ok(None);
+        }
+        items.push(term_items);
+    }
+    items.reverse();
+    Ok(tested.map(|tested| (tested, items)))
+}
+
+/// Whether this is a column, or a cast of one that the simplifier may remove.
+fn is_column(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(_) => true,
+        Expr::Cast(cast) => matches!(*cast.expr, Expr::Column(_)),
+        Expr::TryCast(cast) => matches!(*cast.expr, Expr::Column(_)),
+        _ => false,
+    }
+}
+
 #[allow(clippy::mutable_key_type)] // The items are literals, whose hash does not change.
 fn combine_lists(
     expr: Expr,
@@ -217,22 +354,8 @@ fn combine_lists(
         }));
     }
 
-    // The other combinations are unions, which DataFusion gets right.
-    let is_set_rule = |left: &InList, right: &InList| {
-        let is_union = if op == Operator::And {
-            left.negated && right.negated
-        } else {
-            !(left.negated && right.negated)
-        };
-        !is_union
-            && left.expr == right.expr
-            && !left.list.is_empty()
-            && !right.list.is_empty()
-            && !left.expr.is_volatile()
-    };
-    let (mut left, mut right) = match (left, right) {
-        (Expr::InList(left), Expr::InList(right)) if is_set_rule(&left, &right) => (left, right),
-        (left, right) => return Ok(Transformed::yes(binary(left, op, right))),
+    let Some((mut left, mut right)) = set_rule_lists(&left, op, &right)? else {
+        return Ok(Transformed::yes(binary(left, op, right)));
     };
     for list in [&mut left, &mut right] {
         for value in &mut list.list {
