@@ -824,6 +824,7 @@ mod tests {
     use arrow_array::{Array, Float64Array};
     use arrow_schema::{Field, Schema};
     use datafusion::functions_nested::expr_fn::array_has;
+    use datafusion::logical_expr::cast;
     use datafusion::prelude::{col, lit};
     use rstest::rstest;
 
@@ -836,9 +837,24 @@ mod tests {
             Field::new("a", DataType::Float64, true),
             Field::new("b", DataType::Float64, true),
             Field::new_list("l", Field::new_list_field(DataType::Float64, true), true),
+            Field::new("d", dictionary_type(), true),
+            Field::new("e", dictionary_type(), true),
         ]))
         .unwrap();
         rewrite_float_comparisons(expr, &schema).unwrap()
+    }
+
+    fn dictionary_type() -> DataType {
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Float64))
+    }
+
+    /// The literal coercion builds for a comparison with a dictionary column.
+    fn dictionary(value: f64) -> Expr {
+        Expr::Literal(dictionary_value(value), None)
+    }
+
+    fn dictionary_value(value: f64) -> ScalarValue {
+        ScalarValue::Dictionary(Box::new(DataType::Int32), Box::new(Float64(Some(value))))
     }
 
     fn compare(left: Expr, op: Operator, right: Expr) -> Expr {
@@ -1085,6 +1101,49 @@ mod tests {
     }
 
     #[test]
+    fn dictionary_literals_are_rewritten_like_floats() {
+        assert_eq!(
+            rewrite(col("d").eq(dictionary(0.0))),
+            Expr::InList(InList {
+                expr: Box::new(col("d")),
+                list: vec![dictionary(-0.0), dictionary(0.0)],
+                negated: false,
+            })
+        );
+        assert_eq!(
+            rewrite(col("d").in_list(vec![dictionary(-0.0), dictionary(1.0)], true)),
+            col("d").in_list(
+                vec![dictionary(-0.0), dictionary(1.0), dictionary(0.0)],
+                true
+            )
+        );
+        assert_eq!(
+            rewrite(compare(col("d"), Operator::Lt, dictionary(0.0))),
+            expected_ordered("d", Operator::Lt, dictionary_value(-0.0))
+        );
+        // A finite bound gets the range that moves negative NaNs above it.
+        assert_eq!(
+            rewrite(compare(col("d"), Operator::GtEq, dictionary(1.0))),
+            expected_ordered("d", Operator::GtEq, dictionary_value(1.0))
+        );
+    }
+
+    #[test]
+    fn dictionary_operands_are_decoded_for_the_udf() {
+        let decoded = |column: &str| cast(col(column), DataType::Float64);
+        assert_eq!(
+            rewrite(compare(col("d"), Operator::Lt, dictionary(f64::NAN))),
+            compare_floats_expr(decoded("d"), Operator::Lt, lit(f64::NAN))
+        );
+        let rewritten = rewrite(col("d").lt(col("e")));
+        assert_eq!(
+            rewritten,
+            compare_floats_expr(decoded("d"), Operator::Lt, decoded("e"))
+        );
+        assert_eq!(rewrite(rewritten.clone()), rewritten);
+    }
+
+    #[test]
     fn an_in_list_gains_the_missing_encoding() {
         assert_eq!(
             rewrite(Expr::InList(InList {
@@ -1294,10 +1353,18 @@ mod tests {
     #[case::is_distinct_from("value IS DISTINCT FROM 0.0")]
     #[case::simple_case("CASE value WHEN 0.0 THEN 'z' ELSE 'n' END = 'z'")]
     #[case::searched_case("CASE WHEN value = 0.0 THEN TRUE END")]
+    #[case::dictionary_eq("encoded = 0.0")]
+    #[case::dictionary_in_list("encoded IN (0.0, 1.0)")]
+    #[case::dictionary_lt("encoded < 0.0")]
+    #[case::dictionary_between("encoded BETWEEN -0.0 AND 1.0")]
+    #[case::dictionary_nan("encoded < CAST('NaN' AS DOUBLE)")]
+    #[case::dictionary_column_comparison("encoded < encoded_other")]
     fn optimizing_twice_changes_nothing(#[case] filter: &str) {
         let schema = Arc::new(Schema::new(vec![
             Field::new("value", DataType::Float64, true),
             Field::new("other", DataType::Float64, true),
+            Field::new("encoded", dictionary_type(), true),
+            Field::new("encoded_other", dictionary_type(), true),
             Field::new_list(
                 "values",
                 Field::new_list_field(DataType::Float64, true),
