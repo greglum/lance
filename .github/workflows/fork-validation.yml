@@ -1,0 +1,71 @@
+name: Fork validation
+run-name: merge-insert a06b01fa35dc76c40185a5a889ff26de8b89f047
+
+on:
+  push:
+    branches: ["fork-validation/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-validation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'greglum/lance'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: a06b01fa35dc76c40185a5a889ff26de8b89f047
+          persist-credentials: false
+      - name: Confirm the tested commit
+        run: test "$(git rev-parse HEAD)" = "a06b01fa35dc76c40185a5a889ff26de8b89f047"
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h .
+      - name: Add 24 GiB of temporary swap
+        shell: bash
+        run: |
+          free -h
+          available=$(df -B1 --output=avail / | tail -1 | tr -dc '0-9')
+          if (( available < 48 * 1024 * 1024 * 1024 )); then
+            echo "::error::Need 48 GiB free for swap and build outputs"
+            exit 1
+          fi
+          swap=$(sudo mktemp /lance-swap.XXXXXXXX)
+          sudo fallocate -l 24G "$swap"
+          sudo mkswap "$swap"
+          sudo swapon "$swap"
+          free -h
+          df -h /
+      - name: Validate
+        shell: bash
+        run: |
+          free -h -s 60 &
+          sampler=$!
+          trap 'kill "$sampler" 2>/dev/null || true' EXIT
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler libssl-dev
+          export CARGO_BUILD_JOBS=1 CARGO_PROFILE_CI_DEBUG=0
+          log="$RUNNER_TEMP/merge-insert.log"
+          cargo test --profile ci --locked -p lance --lib -- dataset::write::merge_insert | tee "$log"
+          grep -Eq '^test result: ok[.] [1-9][0-9]* passed' "$log"
+      - name: Report disk space
+        if: always()
+        run: df -h .
+      - name: Report memory and kernel memory pressure
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          free -h
+          sudo dmesg | grep -Ei 'out of memory|oom-kill|killed process' | tail -30 || true
