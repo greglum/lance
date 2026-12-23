@@ -3441,7 +3441,9 @@ pub(super) mod tests {
         make_array,
     };
     use arrow_schema::{DataType, Field as ArrowField};
-    use lance_core::utils::allocation_extent::{MAX_READ_PADDING, register_extent};
+    use lance_core::utils::allocation_extent::{
+        ExtentRegistration, MAX_READ_PADDING, register_extent,
+    };
 
     use crate::buffer::LanceBuffer;
     use crate::compression::{
@@ -3846,11 +3848,30 @@ pub(super) mod tests {
         }
     }
 
-    struct SharedBacking(Arc<OffsetBacking>);
+    /// Fields drop in order, so the registration ends before the memory is freed. Otherwise
+    /// a test on another thread could get the same address and register it a second time.
+    struct SharedBacking {
+        _registration: Option<ExtentRegistration>,
+        backing: Arc<OffsetBacking>,
+    }
+
+    impl SharedBacking {
+        fn new(backing: Arc<OffsetBacking>, registered: bool) -> Self {
+            let registration = registered.then(|| {
+                let region = &backing.bytes[backing.start..backing.start + backing.len];
+                register_extent(region.as_ptr(), region.len())
+            });
+            Self {
+                _registration: registration,
+                backing,
+            }
+        }
+    }
 
     impl AsRef<[u8]> for SharedBacking {
         fn as_ref(&self) -> &[u8] {
-            &self.0.bytes[self.0.start..self.0.start + self.0.len]
+            let backing = &self.backing;
+            &backing.bytes[backing.start..backing.start + backing.len]
         }
     }
 
@@ -3900,7 +3921,6 @@ pub(super) mod tests {
             panic!("expected fixed-width value plane");
         };
         let mut owner_alive: Option<Box<dyn Fn() -> bool>> = None;
-        let mut registration = None;
         plane.data = match ownership {
             "owned" => plane.data.deep_copy(),
             "shared" => plane.data,
@@ -3935,10 +3955,8 @@ pub(super) mod tests {
                 let backing = Arc::new(OffsetBacking::new(&plane.data, hidden, misalignment));
                 let weak = Arc::downgrade(&backing);
                 owner_alive = Some(Box::new(move || weak.upgrade().is_some()));
-                let region = &backing.bytes[backing.start..backing.start + backing.len];
-                registration = Some(register_extent(region.as_ptr(), region.len()));
-                let visible =
-                    bytes::Bytes::from_owner(SharedBacking(backing)).slice(..expected_size);
+                let visible = bytes::Bytes::from_owner(SharedBacking::new(backing, true))
+                    .slice(..expected_size);
                 let input = LanceBuffer::from_bytes(visible, 1);
                 assert_eq!(input.clone().into_buffer().capacity(), expected_size);
                 input
@@ -3975,7 +3993,6 @@ pub(super) mod tests {
         // A custom owner stays alive exactly when its allocation became the decoded page.
         assert!(owner_alive.is_none_or(|alive| alive() == reused));
         drop(alias);
-        drop(registration);
         assert_eq!(values.data.len(), expected_size);
         assert_eq!(values.data.clone().into_buffer().capacity(), expected_size);
 
@@ -3996,9 +4013,7 @@ pub(super) mod tests {
     ) {
         let backing = Arc::new(OffsetBacking::new(&[7_u8; 8192], 64 * 1024 * 1024, 0));
         let owner = Arc::downgrade(&backing);
-        let region = &backing.bytes[backing.start..backing.start + backing.len];
-        let registration = registered.then(|| register_extent(region.as_ptr(), region.len()));
-        let bytes = bytes::Bytes::from_owner(SharedBacking(backing));
+        let bytes = bytes::Bytes::from_owner(SharedBacking::new(backing, registered));
         let alias = shared_bytes.then(|| bytes.clone());
         // The I/O layer slices Bytes before LanceBuffer wraps it in Arrow.
         let input = LanceBuffer::from_bytes(bytes.slice(4096..8192), 1).into_buffer();
@@ -4028,7 +4043,6 @@ pub(super) mod tests {
         );
         let retains_hidden_capacity = owner.upgrade().is_some();
         drop(decoded);
-        drop(registration);
         assert!(owner.upgrade().is_none());
         assert!(
             !retains_hidden_capacity,
