@@ -661,6 +661,19 @@ def test_lsm_scanner_json_column(tmp_path):
     assert pa.Table.from_batches(scanner().to_batches()).sort_by("id") == expected
     assert scanner().count_rows() == 2
 
+    with base_ds.mem_wal_writer(
+        str(uuid.uuid4()), durable_write=True, max_wal_buffer_size=1
+    ) as writer:
+        writer.put(base_ds.to_table())
+        extra = pa.table(
+            {"id": [3, 4], "doc": ['{"c":3}', None]}, schema=base_ds.schema
+        )
+        writer.put(extra)
+        combined = pa.concat_tables([expected, extra])
+        assert writer.lsm_scanner().to_table().sort_by("id") == combined
+        writer.flush()
+        assert LsmScanner.latest(base_ds).to_table().sort_by("id") == combined
+
 
 def test_shard_writer_flush_publishes_pending_writes(tmp_path):
     ds = _mem_wal_dataset(tmp_path)

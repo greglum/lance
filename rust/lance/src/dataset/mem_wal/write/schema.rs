@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, new_null_array};
 use arrow_schema::Schema as ArrowSchema;
+use lance_arrow::json::{convert_json_columns, has_arrow_json_fields, has_json_fields};
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 
@@ -47,17 +48,16 @@ fn pk_index_columns(pk_columns: &[String], pk_field_ids: &[i32]) -> Vec<(String,
         .collect()
 }
 
-/// Reject caller input whose columns or types differ from the logical schema,
-/// or that holds a null in a non-nullable column.
+/// Encode Arrow JSON and check column names, types and nullability before writing.
 ///
 /// This is the only nullability check: nothing later rejects a bad null. It
 /// must run before the WAL append, or a bad batch would fail every replay.
-pub(super) fn validate_against_logical_schema(
+pub(super) fn prepare_logical_batches(
     logical_schema: &Arc<ArrowSchema>,
-    batches: &[RecordBatch],
+    batches: &mut [RecordBatch],
 ) -> Result<()> {
-    for (i, batch) in batches.iter().enumerate() {
-        validate_logical_batch(logical_schema, i, batch)?;
+    for (i, batch) in batches.iter_mut().enumerate() {
+        prepare_logical_batch(logical_schema, i, batch)?;
     }
     Ok(())
 }
@@ -84,11 +84,12 @@ pub(super) fn validate_wal_only_batch_schemas(batches: &[RecordBatch]) -> Result
     Ok(())
 }
 
-fn validate_logical_batch(
+fn prepare_logical_batch(
     logical_schema: &Arc<ArrowSchema>,
     i: usize,
-    batch: &RecordBatch,
+    batch: &mut RecordBatch,
 ) -> Result<RecordBatch> {
+    let mut encode_json = false;
     // Later steps match columns by position, so check names here too.
     for (col, (expected, actual)) in logical_schema
         .fields()
@@ -104,6 +105,22 @@ fn validate_logical_batch(
                 expected.name()
             )));
         }
+        if expected.data_type() != actual.data_type() && has_arrow_json_fields(actual) {
+            if !has_json_fields(expected) {
+                return Err(Error::invalid_input(format!(
+                    "batch {i} column '{}' contains Arrow JSON but the table declares {}",
+                    actual.name(),
+                    expected.data_type()
+                )));
+            }
+            encode_json = true;
+        }
+    }
+    // The base schema already uses JSONB. Keep the encoded columns so the
+    // memtable and WAL store the same values we validate here.
+    if encode_json {
+        *batch = convert_json_columns(batch)
+            .map_err(|e| Error::invalid_input(format!("batch {i}: {e}")))?;
     }
     RecordBatch::try_new(logical_schema.clone(), batch.columns().to_vec()).map_err(|e| {
         Error::invalid_input(format!(
@@ -422,13 +439,13 @@ impl Incoming {
 
     /// Validate a write before a pressure-driven freeze. The schema can change
     /// during admission, so the eventual insert still shapes under the lock.
-    pub(super) fn validate_before_freeze(&self, schema: &WriterSchema) -> Result<()> {
+    pub(super) fn validate_before_freeze(&mut self, schema: &WriterSchema) -> Result<()> {
         match self {
             Self::Rows(batches) => {
                 let has_blobs = schema.has_blob_v2();
-                for (i, batch) in batches.iter().enumerate() {
+                for (i, batch) in batches.iter_mut().enumerate() {
                     // The caller may omit the field metadata identifying a Blob.
-                    let logical = validate_logical_batch(&schema.logical, i, batch)?;
+                    let logical = prepare_logical_batch(&schema.logical, i, batch)?;
                     if has_blobs {
                         BlobPreprocessor::validate_mem_wal_batch(&logical)?;
                     }
@@ -447,7 +464,7 @@ impl Incoming {
                     .cloned()
                     .collect::<Vec<_>>();
                 let key_schema = Arc::new(ArrowSchema::new(fields));
-                for batch in keys {
+                for batch in keys.iter() {
                     build_tombstone_batch(batch, &key_schema, pk)?;
                 }
                 validate_fresh_dictionary_capacity(&key_schema, keys)
@@ -458,8 +475,8 @@ impl Incoming {
     /// The batches to insert, under `schema`'s storage schema.
     pub(super) fn shape(self, schema: &WriterSchema) -> Result<Vec<RecordBatch>> {
         match self {
-            Self::Rows(batches) => {
-                validate_against_logical_schema(&schema.logical, &batches)?;
+            Self::Rows(mut batches) => {
+                prepare_logical_batches(&schema.logical, &mut batches)?;
                 // Callers pass logical-shaped batches and never name
                 // `_tombstone`.
                 batches
