@@ -660,27 +660,7 @@ fn conflicts_with_unseen_schema_change(
         .flat_map(|fragment| &fragment.files)
         .flat_map(|file| file.fields.iter())
         .filter(|field_id| **field_id >= 0)
-        .any(|field_id| {
-            match (
-                read_schema.field_ancestry_by_id(*field_id),
-                latest_schema.field_ancestry_by_id(*field_id),
-            ) {
-                // An overwrite can reuse an id for another column of the same
-                // type, or put the same path under another container kind, so
-                // every ancestor must keep its name and kind.
-                (Some(read_path), Some(latest_path)) => {
-                    !read_path
-                        .iter()
-                        .map(|field| (&field.name, &field.logical_type))
-                        .eq(latest_path
-                            .iter()
-                            .map(|field| (&field.name, &field.logical_type)))
-                        || read_path.last().map(|field| field.data_type())
-                            != latest_path.last().map(|field| field.data_type())
-                }
-                _ => true,
-            }
-        });
+        .any(|field_id| field_path_or_type_changed(read_schema, latest_schema, *field_id));
     let requires_new_values = latest_schema.fields_pre_order().any(|field| {
         !field.nullable
             && read_schema
@@ -688,6 +668,34 @@ fn conflicts_with_unseen_schema_change(
                 .is_none_or(|read_field| read_field.nullable)
     });
     changes_written_field || requires_new_values
+}
+
+/// Whether the field with id `field_id` is missing from either schema, or has
+/// another path or type in `latest_schema` than in `read_schema`.
+pub(super) fn field_path_or_type_changed(
+    read_schema: &Schema,
+    latest_schema: &Schema,
+    field_id: i32,
+) -> bool {
+    match (
+        read_schema.field_ancestry_by_id(field_id),
+        latest_schema.field_ancestry_by_id(field_id),
+    ) {
+        // An overwrite can reuse an id for another column of the same
+        // type, or put the same path under another container kind, so
+        // every ancestor must keep its name and kind.
+        (Some(read_path), Some(latest_path)) => {
+            !read_path
+                .iter()
+                .map(|field| (&field.name, &field.logical_type))
+                .eq(latest_path
+                    .iter()
+                    .map(|field| (&field.name, &field.logical_type)))
+                || read_path.last().map(|field| field.data_type())
+                    != latest_path.last().map(|field| field.data_type())
+        }
+        _ => true,
+    }
 }
 
 /// See `RewriteReuseState`. `dataset` is the handle the transaction is committed
