@@ -1,0 +1,44 @@
+name: Fork validation
+run-name: table 47506c6a725305a23d7bc5355d01af6715f9facd
+
+on:
+  push:
+    branches: ["fork-validation/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-validation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'greglum/lance'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: 47506c6a725305a23d7bc5355d01af6715f9facd
+          persist-credentials: false
+      - name: Confirm the tested commit
+        run: test "$(git rev-parse HEAD)" = "47506c6a725305a23d7bc5355d01af6715f9facd"
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h .
+      - name: Validate
+        shell: bash
+        run: |
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler libssl-dev
+          export CARGO_BUILD_JOBS=2
+          cargo test --profile ci --locked -p lance-table -p lance-table-runtime
+      - name: Report disk space
+        if: always()
+        run: df -h .
