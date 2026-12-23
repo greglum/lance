@@ -201,6 +201,9 @@ async fn test_partial_projection_with_filter_on_same_column(
 #[case::column_items("x IN (y, 100) AND x IN (z, 200)", vec![1])]
 #[case::wrapped_equal_true("NOT ((x IN (1, 2) AND x IN (3, 4)) = TRUE)", vec![1, 2, 3])]
 #[case::wrapped_in_true("(x NOT IN (1, 2) OR x NOT IN (3, 4)) IN (TRUE)", vec![1, 2, 3])]
+#[case::equality_chains("NOT ((x = 1 OR 2 = x) AND (x = 3 OR NOT (x != 4)))", vec![1, 2, 3])]
+#[case::equal_false("(x IN (1, 2)) = FALSE OR x NOT IN (3, 4)", vec![1, 2, 3])]
+#[case::joined_float_lists("NOT ((f IN (1, 2) OR f IN (5, 6)) AND f IN (3, 4))", vec![1, 2, 3])]
 #[tokio::test]
 async fn test_filter_and_delete_with_two_in_lists(
     #[case] filter: &str,
@@ -212,7 +215,8 @@ async fn test_filter_and_delete_with_two_in_lists(
         ("id", Int32, [1, 2, 3, 4]),
         ("x", Int32, [Some(1), Some(3), Some(5), None]),
         ("y", Int32, [1, 3, 9, 9]),
-        ("z", Int32, [1, 9, 5, 9])
+        ("z", Int32, [1, 9, 5, 9]),
+        ("f", Float64, [Some(1.0), Some(3.0), Some(5.0), None])
     )
     .unwrap();
     let mut dataset = Dataset::write(
