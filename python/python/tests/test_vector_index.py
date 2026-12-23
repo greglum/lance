@@ -148,8 +148,9 @@ def test_create_index_supported_int8_definition(tmp_path, index_type, metric):
 )
 @pytest.mark.parametrize("refine_factor", [None, 2])
 @pytest.mark.parametrize("index_mode", ["complete", "appended"])
+@pytest.mark.parametrize("repeat", range(20))
 def test_query_supported_int8_index(
-    tmp_path, index_type, metric, refine_factor, index_mode
+    tmp_path, index_type, metric, refine_factor, index_mode, repeat
 ):
     # Thirteen groups of near-identical vectors around well-separated centers of
     # equal norm. The five nearest rows of a query are then its own group for L2
