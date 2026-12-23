@@ -1198,6 +1198,22 @@ def test_add_columns_rejects_nested_list_child_with_other_lengths(tmp_path, new_
             [1.0, 2.0],
             id="fixed_size_list",
         ),
+        pytest.param(
+            pa.field(
+                "z",
+                pa.struct([("a", pa.int64()), ("b", pa.int32())]),
+                metadata={"lance-encoding:packed": "true"},
+            ),
+            {"a": 1, "b": 2},
+            {"a": 1, "b": 2},
+            id="packed_struct",
+        ),
+        pytest.param(
+            pa.field("z", pa.map_(pa.utf8(), pa.int64())),
+            [("k", 1)],
+            [("k", 1)],
+            id="map",
+        ),
     ],
 )
 def test_add_columns_list_child_kept_in_another_form(tmp_path, child, value, read_back):
@@ -1218,7 +1234,7 @@ def test_add_columns_list_child_kept_in_another_form(tmp_path, child, value, rea
     def seen(item):
         # A blob reads back as its description.
         z = item["z"]
-        return item["p"], z["size"] if isinstance(z, dict) else z
+        return item["p"], z["size"] if isinstance(z, dict) and "size" in z else z
 
     merged = lance.dataset(tmp_path).to_table()["s"].to_pylist()
     assert [row and [seen(item) for item in row] for row in merged] == [
