@@ -55,16 +55,24 @@ public abstract class SchemaOperation implements Operation {
    * @param allocator the buffer allocator
    * @return the schema address
    */
-  public long exportSchema(BufferAllocator allocator) {
-    if (cSchema == null) {
-      this.cSchema = Utils.toFfi(schema, allocator);
-    }
+  public synchronized long exportSchema(BufferAllocator allocator) {
+    release();
+    this.cSchema = Utils.toFfi(schema, allocator);
     return cSchema.memoryAddress();
   }
 
-  public void release() {
-    if (cSchema != null) {
-      cSchema.close();
+  @Override
+  public synchronized void release() {
+    ArrowSchema exported = this.cSchema;
+    this.cSchema = null;
+    if (exported != null) {
+      try {
+        if (exported.snapshot().release != 0) {
+          exported.release();
+        }
+      } finally {
+        exported.close();
+      }
     }
   }
 

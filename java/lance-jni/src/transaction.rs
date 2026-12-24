@@ -1780,16 +1780,31 @@ fn convert_schema_from_operation(
     manifest: Option<&Manifest>,
     operation_name: &str,
 ) -> Result<ConvertedSchema> {
-    let schema_ptr = env
-        .call_method(
-            java_operation,
-            "exportSchema",
-            "(Lorg/apache/arrow/memory/BufferAllocator;)J",
-            &[JValue::Object(java_allocator)],
-        )?
-        .j()?;
-    let c_schema_ptr = schema_ptr as *mut FFI_ArrowSchema;
-    let c_schema = unsafe { FFI_ArrowSchema::from_raw(c_schema_ptr) };
+    let c_schema = {
+        // Hold the Java monitor across export and move so another thread cannot
+        // release or overwrite cSchema before from_raw takes ownership.
+        let _guard = env.lock_obj(java_operation)?;
+        let schema_ptr = env
+            .call_method(
+                java_operation,
+                "exportSchema",
+                "(Lorg/apache/arrow/memory/BufferAllocator;)J",
+                &[JValue::Object(java_allocator)],
+            )?
+            .j()?;
+        if schema_ptr == 0 {
+            return Err(Error::input_error(format!(
+                "{operation_name} exported a null ArrowSchema pointer"
+            )));
+        }
+        let c_schema_ptr = schema_ptr as *mut FFI_ArrowSchema;
+        unsafe { FFI_ArrowSchema::from_raw(c_schema_ptr) }
+    };
+    if c_schema.release.is_none() || c_schema.format.is_null() {
+        return Err(Error::input_error(format!(
+            "{operation_name} exported an already consumed or empty ArrowSchema"
+        )));
+    }
     let arrow_schema = Schema::try_from(&c_schema)?;
 
     convert_arrow_schema(&arrow_schema, manifest, operation_name)
