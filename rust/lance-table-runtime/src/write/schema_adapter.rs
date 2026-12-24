@@ -152,9 +152,22 @@ impl SchemaAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{Array, StringArray, StringViewArray, StructArray};
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
+    use arrow_array::{
+        Array, BinaryViewArray, DictionaryArray, Int32Array, ListArray, MapArray, StringArray,
+        StringViewArray, StructArray,
+    };
+    use arrow_buffer::OffsetBuffer;
     use lance_arrow::ARROW_EXT_NAME_KEY;
     use lance_arrow::json::ARROW_JSON_EXT_NAME;
+    use rstest::rstest;
+
+    fn dict_array(keys: Vec<Option<i32>>, values: ArrayRef, key_type: DataType) -> ArrayRef {
+        let target = DataType::Dictionary(Box::new(key_type), Box::new(values.data_type().clone()));
+        let base = DictionaryArray::<Int32Type>::try_new(Int32Array::from(keys), values).unwrap();
+        arrow_cast::cast(&base, &target).unwrap()
+    }
 
     #[test]
     fn nested_views_and_json_reader_schema_matches_batches() {
@@ -204,5 +217,167 @@ mod tests {
             "preserved"
         );
         assert!(!SchemaAdapter::new(converted.schema()).requires_physical_conversion());
+    }
+
+    #[rstest]
+    #[case::int8_utf8(DataType::Int8, DataType::Utf8View, DataType::Utf8)]
+    #[case::uint8_binary(DataType::UInt8, DataType::BinaryView, DataType::Binary)]
+    #[case::int32_utf8(DataType::Int32, DataType::Utf8View, DataType::Utf8)]
+    #[case::uint64_binary(DataType::UInt64, DataType::BinaryView, DataType::Binary)]
+    fn dictionary_of_views_downcasts(
+        #[case] key_type: DataType,
+        #[case] view_type: DataType,
+        #[case] physical_type: DataType,
+    ) {
+        let values: ArrayRef = if view_type == DataType::Utf8View {
+            Arc::new(StringViewArray::from(vec![
+                Some("short"),
+                Some("a view value longer than twelve bytes"),
+                None,
+            ]))
+        } else {
+            Arc::new(BinaryViewArray::from(vec![
+                Some(b"short".as_slice()),
+                Some(b"a view value longer than twelve bytes".as_slice()),
+                None,
+            ]))
+        };
+        let input = dict_array(
+            vec![Some(0), Some(1), None, Some(2), Some(0)],
+            values,
+            key_type.clone(),
+        );
+        let expected_type = DataType::Dictionary(Box::new(key_type), Box::new(physical_type));
+        let expected = arrow_cast::cast(input.as_ref(), &expected_type).unwrap();
+        let batch = RecordBatch::try_from_iter([("c", input)]).unwrap();
+        let adapter = SchemaAdapter::new(batch.schema());
+        let mut reader = adapter.to_physical_reader(Box::new(RecordBatchIterator::new(
+            [Ok(batch.clone())],
+            batch.schema(),
+        )));
+        let converted = reader.next().unwrap().unwrap();
+        assert_eq!(converted.schema(), reader.schema());
+        assert_eq!(converted, adapter.to_physical_batch(batch).unwrap());
+        assert_eq!(converted.column(0).as_ref(), expected.as_ref());
+        assert!(!SchemaAdapter::new(converted.schema()).requires_physical_conversion());
+    }
+
+    #[test]
+    fn empty_dictionary_of_views_downcasts() {
+        let expected = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        for keys in [vec![], vec![None, None]] {
+            let empty_vals = Arc::new(StringViewArray::from(Vec::<Option<&str>>::new()));
+            let input = dict_array(keys, empty_vals, DataType::Int32);
+            let batch = RecordBatch::try_from_iter([("c", input.clone())]).unwrap();
+            let converted = SchemaAdapter::new(batch.schema())
+                .to_physical_batch(batch)
+                .unwrap();
+            assert_eq!(
+                converted.column(0).as_ref(),
+                arrow_cast::cast(input.as_ref(), &expected)
+                    .unwrap()
+                    .as_ref()
+            );
+            assert!(converted.column(0).as_any_dictionary().values().is_empty());
+        }
+    }
+
+    #[test]
+    fn nested_dictionary_of_views_in_list_struct_and_map() {
+        let f = |n, dt, nul| Arc::new(ArrowField::new(n, dt, nul));
+        let dt_dict = |k, v| DataType::Dictionary(Box::new(k), Box::new(v));
+
+        let d = dict_array(
+            vec![Some(0), None, Some(1)],
+            Arc::new(StringViewArray::from(vec!["a", "longer than twelve bytes"])),
+            DataType::Int32,
+        );
+        let st = StructArray::try_new(
+            vec![f("d", d.data_type().clone(), true)].into(),
+            vec![d],
+            None,
+        )
+        .unwrap();
+        let list_col: ArrayRef = Arc::new(
+            ListArray::try_new(
+                f("item", st.data_type().clone(), true),
+                OffsetBuffer::from_lengths([2, 1]),
+                Arc::new(st),
+                None,
+            )
+            .unwrap(),
+        );
+        let mk = dict_array(
+            vec![Some(0), Some(1), Some(0)],
+            Arc::new(StringViewArray::from(vec!["k1", "k2_long_view_key"])),
+            DataType::Int8,
+        );
+        let mv = dict_array(
+            vec![Some(0), None, Some(1)],
+            Arc::new(BinaryViewArray::from(vec![
+                b"v0".as_slice(),
+                b"v1_long_binary_view".as_slice(),
+            ])),
+            DataType::UInt8,
+        );
+        let entries = StructArray::try_new(
+            vec![
+                f("keys", mk.data_type().clone(), false),
+                f("values", mv.data_type().clone(), true),
+            ]
+            .into(),
+            vec![mk, mv],
+            None,
+        )
+        .unwrap();
+        let map_col: ArrayRef = Arc::new(
+            MapArray::try_new(
+                f("entries", entries.data_type().clone(), false),
+                OffsetBuffer::from_lengths([2, 1]),
+                entries,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+
+        let batch =
+            RecordBatch::try_from_iter([("l", list_col.clone()), ("m", map_col.clone())]).unwrap();
+        let converted = SchemaAdapter::new(batch.schema())
+            .to_physical_batch(batch)
+            .unwrap();
+        assert!(!SchemaAdapter::new(converted.schema()).requires_physical_conversion());
+
+        let exp_list = DataType::List(f(
+            "item",
+            DataType::Struct(vec![f("d", dt_dict(DataType::Int32, DataType::Utf8), true)].into()),
+            true,
+        ));
+        let exp_map = DataType::Map(
+            f(
+                "entries",
+                DataType::Struct(
+                    vec![
+                        f("keys", dt_dict(DataType::Int8, DataType::Utf8), false),
+                        f("values", dt_dict(DataType::UInt8, DataType::Binary), true),
+                    ]
+                    .into(),
+                ),
+                false,
+            ),
+            false,
+        );
+        assert_eq!(
+            converted.column(0).as_ref(),
+            arrow_cast::cast(list_col.as_ref(), &exp_list)
+                .unwrap()
+                .as_ref()
+        );
+        assert_eq!(
+            converted.column(1).as_ref(),
+            arrow_cast::cast(map_col.as_ref(), &exp_map)
+                .unwrap()
+                .as_ref()
+        );
     }
 }
