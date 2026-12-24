@@ -24,7 +24,7 @@ use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::schema_evolution::ColumnAlteration;
 use crate::dataset::transaction::{DataReplacementGroup, Operation, Transaction};
 use crate::dataset::{
-    DatasetRuntimeConfig, ReadParams, deep_clone_copy_parallelism,
+    DatasetRuntimeConfig, NewColumnTransform, ReadParams, deep_clone_copy_parallelism,
     parse_deep_clone_stream_concurrency, sample_row_offsets, validate_dataset_root_for_drop,
     write_manifest_file,
 };
@@ -7872,4 +7872,132 @@ async fn test_fullzip_lazy_shard_bypass_breaks_multi_file_priority_waiting_cycle
     // 5. File B's held response also completes with exact bytes.
     let b_bytes = b_held.await.unwrap();
     assert_eq!(b_bytes[0].as_ref(), &data_b[0..WINDOW as usize]);
+}
+
+#[rstest]
+#[case::utf8_view(DataType::Int32, DataType::Utf8View, DataType::Utf8)]
+#[case::binary_view(DataType::UInt8, DataType::BinaryView, DataType::Binary)]
+#[tokio::test]
+async fn test_write_dictionary_of_views_all_versions(
+    #[values(
+        LanceFileVersion::V2_0,
+        LanceFileVersion::V2_1,
+        LanceFileVersion::V2_2,
+        LanceFileVersion::V2_3
+    )]
+    version: LanceFileVersion,
+    #[case] key_type: DataType,
+    #[case] view_type: DataType,
+    #[case] physical_type: DataType,
+) {
+    let input_type = dictionary_type(key_type.clone(), view_type);
+    let expected_type = dictionary_type(key_type, physical_type);
+    let batch = |ids: Vec<i64>, vals: &[Option<&str>]| {
+        RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(ids)) as ArrayRef),
+            ("c", representation_array(&input_type, vals)),
+        ])
+        .unwrap()
+    };
+    let params = WriteParams {
+        data_storage_version: Some(version),
+        ..Default::default()
+    };
+
+    let b0 = batch(
+        vec![0, 1, 2],
+        &[Some("alpha"), Some("beta_long_view_value"), None],
+    );
+    let b1 = batch(vec![3, 4], &[Some("gamma_different_dict"), Some("alpha")]);
+    let schema = b0.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(b0), Ok(b1)], schema.clone()),
+        "memory://",
+        Some(params.clone()),
+    )
+    .await
+    .unwrap();
+
+    let b2 = batch(
+        vec![5, 6, 7],
+        &[
+            Some("delta_second_frag"),
+            None,
+            Some("beta_long_view_value"),
+        ],
+    );
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(b2)], schema),
+        Arc::new(dataset),
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..params
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+
+    dataset.delete("id = 3").await.unwrap();
+    compact_files(&mut dataset, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+
+    let expected = [
+        Some("alpha"),
+        Some("beta_long_view_value"),
+        None,
+        Some("alpha"),
+        Some("delta_second_frag"),
+        None,
+        Some("beta_long_view_value"),
+    ];
+    let full = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(full["c"].data_type(), &expected_type);
+    assert_eq!(
+        representation_values(full["c"].as_ref()).as_ref(),
+        representation_values(representation_array(&expected_type, &expected).as_ref()).as_ref()
+    );
+}
+
+#[tokio::test]
+async fn test_add_columns_dictionary_of_views() {
+    let base = arrow_array::record_batch!(("id", Int32, [0, 1, 2, 3])).unwrap();
+    let base_schema = base.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(base)], base_schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset.delete("id = 1").await.unwrap();
+
+    let view_type = dictionary_type(DataType::Int32, DataType::Utf8View);
+    let vals = [Some("add_a"), None, Some("add_long_view_value")];
+    let add_batch =
+        RecordBatch::try_from_iter([("s", representation_array(&view_type, &vals))]).unwrap();
+    let add_schema = add_batch.schema();
+    dataset
+        .add_columns(
+            NewColumnTransform::Reader(Box::new(RecordBatchIterator::new(
+                vec![Ok(add_batch)],
+                add_schema,
+            ))),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let result = dataset.scan().try_into_batch().await.unwrap();
+    let expected = dictionary_type(DataType::Int32, DataType::Utf8);
+    assert_eq!(result["s"].data_type(), &expected);
+    assert_eq!(
+        representation_values(result["s"].as_ref()).as_ref(),
+        representation_values(representation_array(&expected, &vals).as_ref()).as_ref()
+    );
 }
