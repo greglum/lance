@@ -995,6 +995,34 @@ public class DatasetTest {
   }
 
   @Test
+  void testOpenSerializedManifestBufferBounds(@TempDir Path tempDir) throws IOException {
+    Path datasetPath = tempDir.resolve("serialized_manifest_bounds");
+    try (BufferAllocator allocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath.toString());
+      try (Dataset dataset1 = testDataset.createEmptyDataset()) {
+        ByteBuffer exact = readManifest(datasetPath.resolve("_versions/1.manifest"));
+        byte[] manifestBytes = new byte[exact.remaining()];
+        exact.get(manifestBytes);
+        ByteBuffer manifestBuffer = FilterTest.BufferShape.HEAP_READ_ONLY.wrap(manifestBytes);
+        int pos = manifestBuffer.position();
+        int lim = manifestBuffer.limit();
+        try (Dataset dataset2 = testDataset.write(1, 5);
+            Dataset reopened =
+                Dataset.open(
+                    allocator,
+                    datasetPath.toString(),
+                    new ReadOptions.Builder().setSerializedManifest(manifestBuffer).build())) {
+          assertEquals(1, reopened.version());
+        }
+        assertEquals(pos, manifestBuffer.position());
+        assertEquals(lim, manifestBuffer.limit());
+      }
+      assertEquals(0, allocator.getAllocatedMemory());
+    }
+  }
+
+  @Test
   void testCreateExist(@TempDir Path tempDir) throws IOException, URISyntaxException {
     String datasetPath = tempDir.resolve("create_exist").toString();
     try (BufferAllocator allocator = new RootAllocator()) {

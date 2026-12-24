@@ -52,6 +52,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -219,6 +220,28 @@ public class MergeInsertTest {
             readAll(result.dataset()).toString());
       }
     }
+  }
+
+  @Test
+  public void testWhenNotMatchedBySourceDeleteSubstraitIfBufferBounds() throws Exception {
+    ByteBuffer buf = FilterTest.BufferShape.HEAP_READ_ONLY.wrap(FilterTest.ID_GTE_4_SUBSTRAIT);
+    int pos = buf.position();
+    int lim = buf.limit();
+    try (VectorSchemaRoot source = buildSource(testDataset.getSchema(), allocator);
+        ArrowArrayStream sourceStream = convertToStream(source, allocator)) {
+      MergeInsertResult result =
+          dataset.mergeInsert(
+              new MergeInsertParams(Collections.singletonList("id"))
+                  .withNotMatchedBySourceDeleteSubstraitIf(buf)
+                  .withNotMatched(MergeInsertParams.WhenNotMatched.DoNothing),
+              sourceStream);
+      try (Dataset merged = result.dataset()) {
+        Assertions.assertEquals(
+            "{0=Person 0, 1=Person 1, 2=Person 2, 3=Person 3}", readAll(merged).toString());
+      }
+    }
+    Assertions.assertEquals(pos, buf.position());
+    Assertions.assertEquals(lim, buf.limit());
   }
 
   @Test

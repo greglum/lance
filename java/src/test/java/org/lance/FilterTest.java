@@ -13,6 +13,7 @@
  */
 package org.lance;
 
+import org.lance.ipc.AsyncScanner;
 import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
 
@@ -32,17 +33,22 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class FilterTest {
   private static BufferAllocator allocator;
@@ -165,6 +171,95 @@ public class FilterTest {
         }
         assertEquals(Collections.singletonList(tags[2]), matched);
       }
+    }
+  }
+
+  // Substrait ExtendedExpression for "id >= 4" on schema (id: int32, name: utf8).
+  static final byte[] ID_GTE_4_SUBSTRAIT =
+      Base64.getDecoder()
+          .decode(
+              "CloSWGh0dHBzOi8vZ2l0aHViLmNvbS9zdWJzdHJhaXQtaW8vc3Vic3RyYWl0L2Jsb2IvbWFpbi9leHRl"
+                  + "bnNpb25zL2Z1bmN0aW9uc19jb21wYXJpc29uLnlhbWwSBxoFGgNndGUaJgocGhoaBAoCEAEiChoI"
+                  + "EgYKAhIAIgAiBhoECgIoBBoGZmlsdGVyIhgKAmlkCgRuYW1lEgwKBCoCEAEKBGICEAE6EBAsKgxB"
+                  + "Y2VybyAyNi4wLjE=");
+
+  enum BufferShape {
+    DIRECT_EXACT,
+    DIRECT_OVERSIZED,
+    DIRECT_OFFSET,
+    DIRECT_UNFLIPPED,
+    HEAP,
+    HEAP_READ_ONLY;
+
+    ByteBuffer wrap(byte[] payload) {
+      byte[] padded = new byte[8 + payload.length + 8];
+      Arrays.fill(padded, (byte) 0x55);
+      System.arraycopy(payload, 0, padded, 8, payload.length);
+      if (this == DIRECT_EXACT) {
+        return ByteBuffer.allocateDirect(payload.length).put(payload).flip();
+      } else if (this == DIRECT_UNFLIPPED) {
+        return ByteBuffer.allocateDirect(payload.length).put(payload);
+      } else if (this == HEAP) {
+        return ByteBuffer.wrap(payload.clone());
+      } else if (this == HEAP_READ_ONLY) {
+        return ByteBuffer.wrap(padded, 8, payload.length).asReadOnlyBuffer();
+      }
+      ByteBuffer direct = ByteBuffer.allocateDirect(padded.length).put(padded);
+      if (this == DIRECT_OVERSIZED) {
+        return direct.position(8).slice().limit(payload.length);
+      }
+      return direct.position(8).limit(8 + payload.length);
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(BufferShape.class)
+  void testSubstraitFilterBufferShapes(BufferShape shape) throws Exception {
+    ByteBuffer buf = shape.wrap(ID_GTE_4_SUBSTRAIT);
+    int pos = buf.position();
+    int lim = buf.limit();
+    try (LanceScanner scanner =
+        dataset.newScan(new ScanOptions.Builder().substraitFilter(buf).build())) {
+      assertEquals(36, scanner.countRows());
+    }
+    assertEquals(pos, buf.position());
+    assertEquals(lim, buf.limit());
+  }
+
+  @Test
+  void testSubstraitAggregateAndAsyncFilterBufferBounds(@TempDir Path tempDir) throws Exception {
+    ByteBuffer exactAgg = TestUtils.aggregateScan("count").build().getSubstraitAggregate().get();
+    byte[] countAgg = new byte[exactAgg.remaining()];
+    exactAgg.get(countAgg);
+    ByteBuffer aggBuf = BufferShape.HEAP_READ_ONLY.wrap(countAgg);
+    ByteBuffer filterBuf = BufferShape.HEAP_READ_ONLY.wrap(ID_GTE_4_SUBSTRAIT);
+    try (BufferAllocator testAllocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset ds =
+          new TestUtils.SimpleTestDataset(testAllocator, tempDir.resolve("agg_bounds").toString());
+      ds.createEmptyDataset().close();
+      ds.write(1, 5).close();
+      try (Dataset multi = ds.write(2, 5)) {
+        multi.delete("id = 3");
+        try (LanceScanner scanner =
+                multi.newScan(new ScanOptions.Builder().substraitAggregate(aggBuf).build());
+            ArrowReader reader = scanner.scanBatches()) {
+          assertTrue(reader.loadNextBatch());
+          assertEquals(8L, reader.getVectorSchemaRoot().getVector(0).getObject(0));
+        }
+        try (AsyncScanner asyncScanner =
+                AsyncScanner.create(
+                    multi,
+                    new ScanOptions.Builder().substraitFilter(filterBuf).build(),
+                    testAllocator);
+            ArrowReader reader = asyncScanner.scanBatchesAsync().get()) {
+          long rows = 0;
+          while (reader.loadNextBatch()) {
+            rows += reader.getVectorSchemaRoot().getRowCount();
+          }
+          assertEquals(2, rows);
+        }
+      }
+      assertEquals(0, testAllocator.getAllocatedMemory());
     }
   }
 
