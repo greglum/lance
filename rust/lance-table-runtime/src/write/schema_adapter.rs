@@ -10,11 +10,15 @@ use arrow_schema::{
 use lance_arrow::json::{arrow_json_to_lance_json, convert_json_columns, has_arrow_json_fields};
 use lance_core::Result;
 
-/// Returns the physical field when it contains view arrays, including nested ones.
-fn physical_field(field: &ArrowField) -> Option<ArrowField> {
-    let data_type = match field.data_type() {
-        DataType::Utf8View => DataType::Utf8,
-        DataType::BinaryView => DataType::Binary,
+/// Returns the physical data type when it contains view arrays, including nested ones.
+fn physical_data_type(data_type: &DataType) -> Option<DataType> {
+    match data_type {
+        DataType::Utf8View => Some(DataType::Utf8),
+        DataType::BinaryView => Some(DataType::Binary),
+        DataType::Dictionary(key_type, value_type) => Some(DataType::Dictionary(
+            key_type.clone(),
+            Box::new(physical_data_type(value_type)?),
+        )),
         DataType::Struct(fields) => {
             let mut physical_fields = None;
             for (index, child) in fields.iter().enumerate() {
@@ -23,19 +27,28 @@ fn physical_field(field: &ArrowField) -> Option<ArrowField> {
                         Arc::new(physical);
                 }
             }
-            DataType::Struct(physical_fields?.into())
+            Some(DataType::Struct(physical_fields?.into()))
         }
-        DataType::List(child) => DataType::List(Arc::new(physical_field(child)?)),
-        DataType::LargeList(child) => DataType::LargeList(Arc::new(physical_field(child)?)),
-        DataType::FixedSizeList(child, size) => {
-            DataType::FixedSizeList(Arc::new(physical_field(child)?), *size)
-        }
+        DataType::List(child) => Some(DataType::List(Arc::new(physical_field(child)?))),
+        DataType::LargeList(child) => Some(DataType::LargeList(Arc::new(physical_field(child)?))),
+        DataType::FixedSizeList(child, size) => Some(DataType::FixedSizeList(
+            Arc::new(physical_field(child)?),
+            *size,
+        )),
         DataType::Map(entries, sorted) => {
-            DataType::Map(Arc::new(physical_field(entries)?), *sorted)
+            Some(DataType::Map(Arc::new(physical_field(entries)?), *sorted))
         }
-        _ => return None,
-    };
-    Some(field.clone().with_data_type(data_type))
+        _ => None,
+    }
+}
+
+/// Returns the physical field when it contains view arrays, including nested ones.
+fn physical_field(field: &ArrowField) -> Option<ArrowField> {
+    Some(
+        field
+            .clone()
+            .with_data_type(physical_data_type(field.data_type())?),
+    )
 }
 
 /// Cast view arrays to offset arrays, preserving nested fields and extension metadata.
