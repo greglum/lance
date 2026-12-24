@@ -1312,7 +1312,7 @@ public class ScanOptions {
      * aggregate input or read the scanned table without filtering or remapping fields. Apply WHERE
      * with {@link #filter(String)}. Filters on individual measures stay in the plan.
      *
-     * @param substraitAggregate direct buffer containing the serialized plan
+     * @param substraitAggregate buffer containing the serialized plan
      * @return Builder instance for method chaining.
      */
     public Builder substraitAggregate(ByteBuffer substraitAggregate) {

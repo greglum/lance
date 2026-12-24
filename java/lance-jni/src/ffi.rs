@@ -10,7 +10,7 @@ use crate::blocking_scanner::get_ordered_index_mode;
 use crate::error::Result;
 use crate::utils::{get_query, get_vector_index_params};
 use jni::objects::{JByteArray, JByteBuffer, JFloatArray, JObjectArray, JString, JValue};
-use jni::sys::{jlong, jobjectArray};
+use jni::sys::{jlong, jobjectArray, jsize};
 use jni::{JNIEnv, objects::JObject};
 use lance_index::scalar::inverted::query::{Occur, Operator};
 
@@ -66,8 +66,9 @@ pub trait JNIEnvExt {
     /// Get `Option<f32>` from Java `Optional<Float>`.
     fn get_f32_opt(&mut self, obj: &JObject) -> Result<Option<f32>>;
 
-    /// Get `Option<&[u8]>` from Java `Optional<ByteBuffer>`.
-    fn get_bytes_opt(&mut self, obj: &JObject) -> Result<Option<&[u8]>>;
+    /// Get `Option<Vec<u8>>` from Java `Optional<ByteBuffer>`, reading `[position, limit)`
+    /// without modifying the buffer's position.
+    fn get_bytes_opt(&mut self, obj: &JObject) -> Result<Option<Vec<u8>>>;
 
     /// Get `Option<Vec<T>>` from Java `Optional<List<T>>`.
     fn get_list_opt<T, F>(&mut self, obj: &JObject, f: F) -> Result<Option<Vec<T>>>
@@ -292,13 +293,56 @@ impl JNIEnvExt for JNIEnv<'_> {
         })
     }
 
-    fn get_bytes_opt(&mut self, obj: &JObject) -> Result<Option<&[u8]>> {
+    fn get_bytes_opt(&mut self, obj: &JObject) -> Result<Option<Vec<u8>>> {
         self.get_optional(obj, |env, java_byte_buffer_obj| {
             let j_byte_buffer = JByteBuffer::from(java_byte_buffer_obj);
-            let raw_data = env.get_direct_buffer_address(&j_byte_buffer)?;
-            let capacity = env.get_direct_buffer_capacity(&j_byte_buffer)?;
-            let data = unsafe { slice::from_raw_parts(raw_data, capacity) };
-            Ok(data)
+            let position = env.get_int_as_usize_from_method(&j_byte_buffer, "position")?;
+            let limit = env.get_int_as_usize_from_method(&j_byte_buffer, "limit")?;
+            // Keep unflipped buffers (position == limit after put()) working by reading [0, limit).
+            let start = if position == limit { 0 } else { position };
+            let len = limit.checked_sub(start).ok_or_else(|| {
+                Error::input_error(format!(
+                    "ByteBuffer limit ({limit}) is less than position ({position})"
+                ))
+            })?;
+            if len == 0 {
+                return Ok(Vec::new());
+            }
+
+            // GetDirectBufferAddress/Capacity return NULL/-1 without throwing a Java exception
+            // for non-direct or non-addressable buffers, so they fall through to duplicate().get().
+            if let Ok(raw_data) = env.get_direct_buffer_address(&j_byte_buffer)
+                && let Ok(capacity) = env.get_direct_buffer_capacity(&j_byte_buffer)
+            {
+                if limit > capacity {
+                    return Err(Error::input_error(format!(
+                        "ByteBuffer limit ({limit}) exceeds direct buffer capacity ({capacity})"
+                    )));
+                }
+                // SAFETY: `j_byte_buffer` is a live JNI local reference for this call,
+                // `raw_data` is non-null, and `start <= limit <= capacity`. Copying into
+                // a `Vec<u8>` ensures no slice outlives Java's buffer.
+                let data = unsafe { slice::from_raw_parts(raw_data.add(start), len) };
+                return Ok(data.to_vec());
+            }
+
+            let duplicate = env
+                .call_method(&j_byte_buffer, "duplicate", "()Ljava/nio/ByteBuffer;", &[])?
+                .l()?;
+            if start != position {
+                env.call_method(&duplicate, "rewind", "()Ljava/nio/ByteBuffer;", &[])?;
+            }
+            let len_jint = jsize::try_from(len).map_err(|_| {
+                Error::input_error(format!("ByteBuffer length ({len}) exceeds Java array size"))
+            })?;
+            let jbytes = env.new_byte_array(len_jint)?;
+            env.call_method(
+                &duplicate,
+                "get",
+                "([B)Ljava/nio/ByteBuffer;",
+                &[JValue::Object(&jbytes)],
+            )?;
+            Ok(env.convert_byte_array(&jbytes)?)
         })
     }
 

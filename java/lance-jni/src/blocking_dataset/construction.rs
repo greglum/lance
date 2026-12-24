@@ -828,7 +828,7 @@ fn inner_open_native<'local>(
     let storage_options = to_rust_map(env, &jmap)?;
     let base_store_params = extract_base_store_params(env, &base_store_params_obj)?;
 
-    // Extract namespace and table_id if provided (before get_bytes_opt which holds borrow)
+    // Extract namespace and table_id if provided
     let namespace_info = extract_namespace_info(env, &namespace_obj, &table_id_obj)?;
     let (namespace, table_id) = match namespace_info {
         Some((ns, tid)) => (Some(ns), Some(tid)),
@@ -857,7 +857,7 @@ fn inner_open_native<'local>(
         metadata_cache_size_bytes,
         storage_options,
         base_store_params,
-        serialized_manifest,
+        serialized_manifest.as_deref(),
         storage_options_provider_arc,
         session,
         namespace,
