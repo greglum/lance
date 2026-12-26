@@ -9,9 +9,9 @@ use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int8Type, Int32Type};
 use arrow_array::{
-    Array, ArrayRef, DictionaryArray, FixedSizeListArray, Float32Array, Float64Array, Int8Array,
-    LargeBinaryArray, LargeStringArray, ListArray, PrimitiveArray, StringArray, StructArray,
-    UInt16Array, UInt32Array, UInt64Array, new_null_array,
+    Array, ArrayRef, BinaryArray, DictionaryArray, FixedSizeListArray, Float32Array, Float64Array,
+    Int8Array, LargeBinaryArray, LargeStringArray, ListArray, PrimitiveArray, StringArray,
+    StructArray, UInt16Array, UInt32Array, UInt64Array, new_null_array,
 };
 use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field as ArrowField};
@@ -687,6 +687,220 @@ async fn test_high_cardinality_32bit_skips_dictionary(#[case] is_float: bool) {
             other => panic!("unexpected page encoding: {other:?}"),
         }
     }
+}
+
+fn page_has_dictionary(page: &EncodedPage) -> bool {
+    match &page.description {
+        PageEncoding::Structural(layout) => matches!(
+            layout.layout.as_ref(),
+            Some(metadata::page_layout::Layout::MiniBlockLayout(mb)) if mb.dictionary.is_some()
+        ),
+        PageEncoding::Planar(layout) => match layout.values.as_ref().and_then(|v| v.codec.as_ref())
+        {
+            Some(pb23::value_plane::Codec::Chunked(chunked)) => chunked.dictionary.is_some(),
+            Some(pb23::value_plane::Codec::Indexed(_)) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn page_payload_bytes(page: &EncodedPage) -> usize {
+    page.data.iter().map(|buf| buf.len()).sum()
+}
+
+#[rstest::rstest]
+#[case::utf8_1char_dense(0)]
+#[case::binary_1byte_dense(1)]
+#[case::utf8_sparse_5words(2)]
+#[case::utf8_sparse_empty_and_multibyte(3)]
+#[tokio::test]
+async fn test_dictionary_encode_short_and_sparse_variable_width(#[case] case_id: usize) {
+    let (array, nullable): (ArrayRef, bool) = match case_id {
+        0 => (
+            Arc::new(StringArray::from_iter_values(
+                (0..2_000usize).map(|i| if i % 2 == 0 { "Y" } else { "N" }),
+            )),
+            false,
+        ),
+        1 => (
+            Arc::new(BinaryArray::from_iter_values((0..2_000usize).map(|i| {
+                if i % 2 == 0 {
+                    b"Y".as_slice()
+                } else {
+                    b"N".as_slice()
+                }
+            }))),
+            false,
+        ),
+        2 => {
+            let words = ["red", "blue", "gold", "cyan", "teal"];
+            (
+                Arc::new(StringArray::from_iter(
+                    (0..4_000usize).map(|i| (i % 5 == 0).then_some(words[(i / 5) % words.len()])),
+                )),
+                true,
+            )
+        }
+        3 => {
+            let words = ["", "a", "é", "日", "🚀"];
+            (
+                Arc::new(StringArray::from_iter(
+                    (0..4_000usize).map(|i| (i % 5 == 0).then_some(words[(i / 5) % words.len()])),
+                )),
+                true,
+            )
+        }
+        other => panic!("unexpected case_id: {other}"),
+    };
+
+    let len = array.len() as u64;
+    let default_field = ArrowField::new("val", array.data_type().clone(), nullable);
+    let no_dict_field =
+        ArrowField::new("val", array.data_type().clone(), nullable).with_metadata(HashMap::from([
+            (DICT_DIVISOR_META_KEY.to_string(), "1000000".to_string()),
+        ]));
+
+    for encoding in [TestEncoding::StructuralU16, TestEncoding::StructuralU32] {
+        let default_page = encode_first_page(default_field.clone(), array.clone(), encoding).await;
+        let no_dict_page = encode_first_page(no_dict_field.clone(), array.clone(), encoding).await;
+        assert!(
+            page_has_dictionary(&default_page),
+            "case {case_id} should dictionary encode under {encoding:?}"
+        );
+        assert!(
+            page_payload_bytes(&default_page) < page_payload_bytes(&no_dict_page),
+            "case {case_id} under {encoding:?}: dictionary page ({} B) should be smaller than non-dict ({} B)",
+            page_payload_bytes(&default_page),
+            page_payload_bytes(&no_dict_page),
+        );
+    }
+
+    let test_cases = TestCases::default()
+        .with_encodings([TestEncoding::StructuralU16, TestEncoding::StructuralU32])
+        .with_page_sizes(vec![1024 * 1024])
+        .with_batch_size(512)
+        .with_range(0..len)
+        .with_range(137..911)
+        .with_indices(vec![0, 1, 17, 511, 512, len - 1])
+        .with_expected_encoding("dictionary");
+
+    check_round_trip_encoding_of_data(vec![array], &test_cases, HashMap::new()).await;
+}
+
+#[tokio::test]
+async fn test_dictionary_encode_nested_short_strings() {
+    // List<Utf8> with short/sparse strings, empty strings, nulls, and multi-byte UTF-8.
+    let mut list_builder = ListBuilder::new(StringBuilder::new());
+    let list_vals = [Some("Y"), Some("N"), Some(""), None, Some("é")];
+    for row in 0..500usize {
+        if row % 10 == 0 {
+            list_builder.append(false);
+        } else {
+            for item in 0..4usize {
+                match list_vals[(row + item) % list_vals.len()] {
+                    Some(v) => list_builder.values().append_value(v),
+                    None => list_builder.values().append_null(),
+                }
+            }
+            list_builder.append(true);
+        }
+    }
+    let list_array: ArrayRef = Arc::new(list_builder.finish());
+
+    let list_cases = TestCases::default()
+        .with_encodings([TestEncoding::StructuralU16, TestEncoding::StructuralU32])
+        .with_page_sizes(vec![1024 * 1024])
+        .with_batch_size(128)
+        .with_range(0..500)
+        .with_range(37..211)
+        .with_indices(vec![0, 1, 10, 127, 128, 499])
+        .with_verify_encoding(Arc::new(|cols, encoding| {
+            let leaf_pages: Vec<_> = cols.iter().flat_map(|c| c.final_pages.iter()).collect();
+            assert!(
+                leaf_pages.iter().any(|p| page_has_dictionary(p)),
+                "List<Utf8> leaf should dictionary encode under {encoding:?}"
+            );
+        }));
+    check_round_trip_encoding_of_data(vec![list_array], &list_cases, HashMap::new()).await;
+
+    // Nullable Struct<Utf8> with a non-null 1-char child and a nullable sparse short-string child.
+    let num_rows = 2_000usize;
+    let flag_child: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..num_rows).map(|i| if i % 2 == 0 { "Y" } else { "N" }),
+    ));
+    let sparse_words = ["", "a", "bb", "é", "🚀"];
+    let tag_child: ArrayRef =
+        Arc::new(StringArray::from_iter((0..num_rows).map(|i| {
+            (i % 5 == 0).then_some(sparse_words[(i / 5) % sparse_words.len()])
+        })));
+    let struct_nulls = NullBuffer::from_iter((0..num_rows).map(|i| i % 7 != 0));
+    let struct_array: ArrayRef = Arc::new(
+        StructArray::try_new(
+            vec![
+                Arc::new(ArrowField::new("flag", DataType::Utf8, false)),
+                Arc::new(ArrowField::new("tag", DataType::Utf8, true)),
+            ]
+            .into(),
+            vec![flag_child, tag_child],
+            Some(struct_nulls),
+        )
+        .unwrap(),
+    );
+
+    let struct_cases = TestCases::default()
+        .with_encodings([TestEncoding::StructuralU16, TestEncoding::StructuralU32])
+        .with_page_sizes(vec![1024 * 1024])
+        .with_batch_size(256)
+        .with_range(0..num_rows as u64)
+        .with_range(100..700)
+        .with_indices(vec![0, 1, 5, 255, 256, (num_rows - 1) as u64])
+        .with_verify_encoding(Arc::new(|cols, encoding| {
+            let dict_cols = cols
+                .iter()
+                .filter(|c| c.final_pages.iter().any(page_has_dictionary))
+                .count();
+            assert_eq!(
+                dict_cols, 2,
+                "both Struct<Utf8> children should dictionary encode under {encoding:?}"
+            );
+        }));
+    check_round_trip_encoding_of_data(vec![struct_array], &struct_cases, HashMap::new()).await;
+}
+
+#[tokio::test]
+async fn test_explicit_codec_and_planar_keep_raw_variable_dict_estimate() {
+    let flags: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..2_000usize).map(|i| if i % 2 == 0 { "Y" } else { "N" }),
+    ));
+
+    // Explicit compression codecs on 2.1/2.2/2.3 keep the raw 4-byte index estimate so
+    // uncompressed flat indices (`none`) and general codecs (`zstd`, `lz4`) cannot regress.
+    for codec in ["none", "zstd", "lz4"] {
+        let field = ArrowField::new("val", DataType::Utf8, false).with_metadata(HashMap::from([(
+            COMPRESSION_META_KEY.to_string(),
+            codec.to_string(),
+        )]));
+        for encoding in [
+            TestEncoding::StructuralU16,
+            TestEncoding::StructuralU32,
+            TestEncoding::StructuralSparse,
+        ] {
+            let page = encode_first_page(field.clone(), flags.clone(), encoding).await;
+            assert!(
+                !page_has_dictionary(&page),
+                "explicit compression={codec} under {encoding:?} should retain raw 4-byte estimate"
+            );
+        }
+    }
+
+    // Lance 2.3 (Planar) is unchanged from main.
+    let default_field = ArrowField::new("val", DataType::Utf8, false);
+    let planar_page = encode_first_page(default_field, flags, TestEncoding::StructuralSparse).await;
+    assert!(
+        !page_has_dictionary(&planar_page),
+        "Planar (v2.3) should retain raw 4-byte variable-width estimate"
+    );
 }
 
 #[rstest::rstest]
