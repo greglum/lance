@@ -81,30 +81,35 @@ def balance_and_or(expression: pc.Expression) -> pc.Expression:
     # in the metadata of its schema.
     try:
         deserialize, (pickled,) = expression.__reduce__()
-    except pa.ArrowNotImplementedError:
-        # Such as a column given by its position
+        batch = pa.ipc.open_file(pickled).get_batch(0)
+        tokens = _metadata_items(batch.schema)
+        balanced = _balance_tokens(tokens, batch)
+        if balanced == tokens:
+            return expression
+        sink = pa.BufferOutputStream()
+        schema = batch.schema.with_metadata(pa.KeyValueMetadata(balanced))
+        with pa.ipc.new_file(sink, schema) as writer:
+            writer.write_batch(batch)
+        return deserialize(sink.getvalue())
+    except Exception:
+        # Some expressions cannot be pickled, such as a column given by its position,
+        # and the pickled form is private to PyArrow and may change.
         return expression
-    batch = pa.ipc.open_file(pickled).get_batch(0)
-    tokens = _metadata_items(batch.schema)
-    balanced = _balance_tokens(tokens, batch)
-    if balanced == tokens:
-        return expression
-    sink = pa.BufferOutputStream()
-    schema = batch.schema.with_metadata(pa.KeyValueMetadata(balanced))
-    with pa.ipc.new_file(sink, schema) as writer:
-        writer.write_batch(batch)
-    return deserialize(sink.getvalue())
 
 
 def _balance_tokens(tokens: list[_Token], batch: pa.RecordBatch) -> list[_Token]:
     # The arguments so far of each call around the current token
     calls: list[list[_Operand]] = [[]]
+    names = []
     fields_left = 0
     for token in tokens:
         key, value = token
         if key == b"call":
             calls.append([])
+            names.append(value)
         elif key == b"end":
+            if names.pop() != value:
+                raise ValueError("unknown form of a call")
             arguments = calls.pop()
             calls[-1].append(_call(value, arguments))
         elif fields_left:
@@ -126,7 +131,9 @@ def _balance_tokens(tokens: list[_Token], batch: pa.RecordBatch) -> list[_Token]
             calls[-1].append(_Operand([token], least, least._replace(calls=1)))
 
     balanced = []
-    remaining: list[Any] = [_balance_chain(operand).tokens for operand in calls[0]]
+    # Fails unless every call is closed and one operand is left
+    ((root,),) = calls
+    remaining: list[Any] = [_balance_chain(root).tokens]
     while remaining:
         item = remaining.pop()
         if isinstance(item, list):

@@ -19,7 +19,8 @@ import pandas.testing as tm
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
-from lance._dataset.expression import balance_and_or
+from lance._dataset import expression
+from lance._dataset.expression import _metadata_items, balance_and_or
 from lance._dataset.scanner import _serialize_expression
 from lance.vector import vec_to_table
 
@@ -1501,6 +1502,26 @@ def test_balance_and_or_with_nested_operands(nested_first):
 
     longer = reduce(or_, fields[33:], nested)
     assert len(_serialize_expression(longer, schema)) < 5 * size
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda tokens: [(b"end", b"or_kleene"), *tokens],
+        lambda tokens: [(b"version", b"2"), *tokens],
+        lambda tokens: tokens[:-1],
+        lambda tokens: [(k, v + b";x" if k == b"call" else v) for k, v in tokens],
+    ],
+    ids=["unreadable", "more_tokens", "fewer_tokens", "other_calls"],
+)
+def test_balance_and_or_with_unknown_pickle_layout(monkeypatch, change):
+    """The pickled form is private to PyArrow, so another version may change it."""
+    chain = reduce(or_, [pc.field("a") == i for i in range(20)])
+    assert balance_and_or(chain) is not chain
+    monkeypatch.setattr(
+        expression, "_metadata_items", lambda schema: change(_metadata_items(schema))
+    )
+    assert balance_and_or(chain) is chain
 
 
 def test_balance_and_or_keeps_other_filters():
