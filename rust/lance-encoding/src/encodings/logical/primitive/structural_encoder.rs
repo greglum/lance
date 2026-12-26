@@ -2547,6 +2547,7 @@ impl PrimitiveStructuralEncoder {
         data: &DataBlock,
         field: &Field,
         policy: DictionaryEncodingPolicy,
+        variable_index_estimate: dict::VariableIndexEstimate,
         num_fallback_values: u64,
         probe_permit: &mut Option<DictProbePermit>,
     ) -> Result<Option<(DataBlock, DataBlock)>> {
@@ -2615,11 +2616,12 @@ impl PrimitiveStructuralEncoder {
         }
         Ok(
             Self::should_dictionary_encode(data, field, policy).and_then(|budget| {
-                let encoded = dict::dictionary_encode(
+                let encoded = dict::dictionary_encode_with_mode(
                     data,
                     budget.max_dict_entries,
                     budget.max_encoded_size,
                     budget.max_dict_bytes,
+                    variable_index_estimate,
                 )?;
                 *probe_permit = budget.probe_permit;
                 Some(encoded)
@@ -3382,10 +3384,18 @@ impl PrimitiveStructuralEncoder {
         // have passed through the ordinary page encoder.
         let mut probe_permit = None;
         let dict_result = if compression_strategy.allows_dictionary() {
+            let variable_index_estimate = if dictionary_policy != DictionaryEncodingPolicy::Planar
+                && compression_strategy.uses_bitpacked_variable_dict_indices(&field)
+            {
+                dict::VariableIndexEstimate::BitPacked
+            } else {
+                dict::VariableIndexEstimate::Raw32
+            };
             Self::try_dictionary_encode(
                 &data_block,
                 &field,
                 dictionary_policy,
+                variable_index_estimate,
                 num_values,
                 &mut probe_permit,
             )?

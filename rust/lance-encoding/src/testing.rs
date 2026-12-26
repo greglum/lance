@@ -40,6 +40,7 @@ use crate::{
         try_raw_per_value, try_uncompressed_fixed_width_miniblock, try_variable_rle_block,
         try_variable_width_miniblock, try_variable_width_miniblock_with_generic_offsets,
         try_variable_width_per_value, try_wide_bitpacking_block, try_wide_bitpacking_miniblock,
+        variable_dict_uses_bitpacked_indices,
     },
     compression_config::{CompressionFieldParams, CompressionParams},
     constants::PCODEC_COMPRESSION,
@@ -142,6 +143,13 @@ impl CompressionStrategy for TestCompressionStrategy {
 
     fn allows_fixed_packed_struct_full_zip(&self) -> bool {
         self.encoding != TestEncoding::StructuralU16
+    }
+
+    fn uses_bitpacked_variable_dict_indices(&self, field: &LanceField) -> bool {
+        matches!(
+            self.encoding,
+            TestEncoding::StructuralU16 | TestEncoding::StructuralU32
+        ) && variable_dict_uses_bitpacked_indices(&self.field_params(field))
     }
 
     fn create_dictionary_index_compressor(

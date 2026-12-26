@@ -279,12 +279,25 @@ impl CompactInterner {
     }
 }
 
+/// How dictionary index storage is priced when checking `max_encoded_size`
+/// for 32-bit offset variable-width blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VariableIndexEstimate {
+    /// Price every dictionary index at its raw 4-byte `i32` width.
+    Raw32,
+    /// Price 32-bit offset dictionary indices at their bit-packed width
+    /// (`ceil(log2(cardinality))` bits/value), matching writers that bit-pack
+    /// or RLE-compress dictionary indices while keeping non-dictionary offsets raw.
+    BitPacked,
+}
+
 fn dict_encode_variable_width<T>(
     variable_width_data_block: &VariableWidthBlock,
     bits_per_offset: u8,
     max_dict_entries: u32,
     max_encoded_size: usize,
     max_dict_bytes: usize,
+    index_estimate: VariableIndexEstimate,
 ) -> Option<(DataBlock, DataBlock)>
 where
     T: ArrowNativeType,
@@ -296,11 +309,12 @@ where
     let offsets = offsets.as_ref();
     let num_items = offsets.len().saturating_sub(1);
     let bytes_per_offset = (bits_per_offset / 8) as usize;
-    let total_indices_bytes = num_items.saturating_mul(DICT_INDICES_BITS_PER_VALUE as usize / 8);
+    let initial_indices_bytes =
+        estimated_variable_indices_bytes(num_items, bits_per_offset, 1, index_estimate);
 
     if num_items > 0
         && (max_dict_entries == 0
-            || total_indices_bytes.saturating_add(bytes_per_offset * 2) > max_encoded_size)
+            || initial_indices_bytes.saturating_add(bytes_per_offset * 2) > max_encoded_size)
     {
         return None;
     }
@@ -360,10 +374,16 @@ where
                 if next_dict_bytes > max_dict_bytes {
                     return None;
                 }
-                let next_offsets_bytes =
-                    (dictionary_offsets_buffer.len() + 1).saturating_mul(bytes_per_offset);
+                let next_cardinality = dictionary_offsets_buffer.len();
+                let next_offsets_bytes = (next_cardinality + 1).saturating_mul(bytes_per_offset);
+                let estimated_indices_bytes = estimated_variable_indices_bytes(
+                    num_items,
+                    bits_per_offset,
+                    next_cardinality,
+                    index_estimate,
+                );
                 let projected_encoded_size = next_dict_bytes
-                    .saturating_add(total_indices_bytes)
+                    .saturating_add(estimated_indices_bytes)
                     .saturating_add(next_offsets_bytes);
                 if projected_encoded_size > max_encoded_size {
                     return None;
@@ -417,6 +437,30 @@ where
 }
 
 #[inline]
+fn estimated_bitpacked_indices_bytes(num_values: usize, cardinality: usize) -> usize {
+    let index_bits = if cardinality <= 1 {
+        0
+    } else {
+        (usize::BITS - (cardinality - 1).leading_zeros()) as usize
+    };
+    num_values.saturating_mul(index_bits).div_ceil(8)
+}
+
+#[inline]
+fn estimated_variable_indices_bytes(
+    num_values: usize,
+    bits_per_offset: u8,
+    cardinality: usize,
+    index_estimate: VariableIndexEstimate,
+) -> usize {
+    if bits_per_offset == 32 && index_estimate == VariableIndexEstimate::BitPacked {
+        estimated_bitpacked_indices_bytes(num_values, cardinality)
+    } else {
+        num_values.saturating_mul(DICT_INDICES_BITS_PER_VALUE as usize / 8)
+    }
+}
+
+#[inline]
 fn estimated_fixed_indices_bytes(
     num_values: usize,
     bits_per_value: u64,
@@ -425,12 +469,7 @@ fn estimated_fixed_indices_bytes(
     if bits_per_value == 32 {
         // 32-bit values cannot fit beneath a sub-1.0 size budget at 32 bits per index,
         // so estimate the bit-packed index footprint (~ceil(log2(cardinality)) bits/value).
-        let index_bits = if cardinality <= 1 {
-            0
-        } else {
-            (usize::BITS - (cardinality - 1).leading_zeros()) as usize
-        };
-        num_values.saturating_mul(index_bits).div_ceil(8)
+        estimated_bitpacked_indices_bytes(num_values, cardinality)
     } else {
         num_values.saturating_mul(DICT_INDICES_BITS_PER_VALUE as usize / 8)
     }
@@ -543,6 +582,22 @@ pub fn dictionary_encode(
     max_encoded_size: usize,
     max_dict_bytes: usize,
 ) -> Option<(DataBlock, DataBlock)> {
+    dictionary_encode_with_mode(
+        data_block,
+        max_dict_entries,
+        max_encoded_size,
+        max_dict_bytes,
+        VariableIndexEstimate::Raw32,
+    )
+}
+
+pub(super) fn dictionary_encode_with_mode(
+    data_block: &DataBlock,
+    max_dict_entries: u32,
+    max_encoded_size: usize,
+    max_dict_bytes: usize,
+    variable_index_estimate: VariableIndexEstimate,
+) -> Option<(DataBlock, DataBlock)> {
     match data_block {
         DataBlock::FixedWidth(fixed_width_data_block) => {
             match fixed_width_data_block.bits_per_value {
@@ -591,6 +646,7 @@ pub fn dictionary_encode(
                     max_dict_entries,
                     max_encoded_size,
                     max_dict_bytes,
+                    variable_index_estimate,
                 ),
                 64 => dict_encode_variable_width::<u64>(
                     variable_width_data_block,
@@ -598,6 +654,7 @@ pub fn dictionary_encode(
                     max_dict_entries,
                     max_encoded_size,
                     max_dict_bytes,
+                    variable_index_estimate,
                 ),
                 _ => None,
             }
@@ -701,7 +758,7 @@ mod tests {
         buffer::LanceBuffer,
         data::{BlockInfo, FixedWidthDataBlock},
     };
-    use arrow_array::{Array, Int8Array, StringArray, make_array};
+    use arrow_array::{Array, BinaryArray, Int8Array, StringArray, make_array};
     use arrow_buffer::{NullBuffer, ScalarBuffer};
     use rstest::rstest;
     use std::sync::Arc;
@@ -1293,5 +1350,186 @@ mod tests {
         boundary_block.compute_stat();
         assert!(dictionary_encode(&boundary_block, 1000, 1799, usize::MAX).is_none());
         assert!(dictionary_encode(&boundary_block, 1000, 1800, usize::MAX).is_some());
+    }
+
+    #[test]
+    fn test_dictionary_encode_short_variable_width_bitpacked_estimate() {
+        let num_values = 1_000usize;
+
+        // 1-char Utf8 at 0% null: raw size = 4 * 1001 + 1000 = 5004, default 0.8x budget = 4003.
+        let utf8_array = StringArray::from_iter_values(
+            (0..num_values).map(|i| if i % 2 == 0 { "Y" } else { "N" }),
+        );
+        let utf8_block = DataBlock::from_array(Arc::new(utf8_array.clone()) as Arc<dyn Array>);
+        let utf8_budget = (utf8_block.data_size() as f64 * 0.8) as usize;
+        assert!(
+            dictionary_encode_with_mode(
+                &utf8_block,
+                500,
+                utf8_budget,
+                usize::MAX,
+                VariableIndexEstimate::Raw32,
+            )
+            .is_none()
+        );
+        let (indices_blk, dict_blk) = dictionary_encode_with_mode(
+            &utf8_block,
+            500,
+            utf8_budget,
+            usize::MAX,
+            VariableIndexEstimate::BitPacked,
+        )
+        .expect("1-char Utf8 at 0% null should dictionary encode with bit-packed index estimate");
+        assert_eq!(dict_blk.num_values(), 2);
+        let decoded = crate::data::DictionaryDataBlock::from_parts(
+            indices_blk.as_fixed_width().unwrap(),
+            dict_blk,
+        )
+        .decode()
+        .unwrap()
+        .into_arrow(DataType::Utf8, true)
+        .unwrap();
+        assert_eq!(make_array(decoded).as_ref(), &utf8_array as &dyn Array);
+
+        // 1-byte Binary at 0% null.
+        let bin_array = BinaryArray::from_iter_values((0..num_values).map(|i| {
+            if i % 2 == 0 {
+                b"Y".as_slice()
+            } else {
+                b"N".as_slice()
+            }
+        }));
+        let bin_block = DataBlock::from_array(Arc::new(bin_array.clone()) as Arc<dyn Array>);
+        let bin_budget = (bin_block.data_size() as f64 * 0.8) as usize;
+        let (_, dict_blk) = dictionary_encode_with_mode(
+            &bin_block,
+            500,
+            bin_budget,
+            usize::MAX,
+            VariableIndexEstimate::BitPacked,
+        )
+        .expect("1-byte Binary at 0% null should dictionary encode with bit-packed index estimate");
+        assert_eq!(dict_blk.num_values(), 2);
+
+        // Sparse short strings (5 words, 80% null -> avg payload <= 1 byte/row).
+        let words = ["red", "blue", "gold", "cyan", "teal"];
+        let sparse_array = StringArray::from_iter(
+            (0..num_values).map(|i| (i % 5 == 0).then_some(words[(i / 5) % words.len()])),
+        );
+        let sparse_block =
+            DataBlock::from_array(Arc::new(sparse_array) as Arc<dyn Array>).remove_outer_validity();
+        let sparse_budget = (sparse_block.data_size() as f64 * 0.8) as usize;
+        let (_, dict_blk) = dictionary_encode_with_mode(
+            &sparse_block,
+            500,
+            sparse_budget,
+            usize::MAX,
+            VariableIndexEstimate::BitPacked,
+        )
+        .expect("sparse short strings should dictionary encode with bit-packed index estimate");
+        assert_eq!(dict_blk.num_values(), 6);
+    }
+
+    #[test]
+    fn test_dictionary_encode_variable_width_bitwidth_boundary() {
+        // 16 distinct 1-byte strings in 1,000 rows:
+        // 4 bits/index -> 500 index bytes + 16 dict bytes + 17 * 4 offset bytes = 584 bytes.
+        let vals_16 = StringArray::from_iter_values((0..1_000usize).map(|i| {
+            std::str::from_utf8(&[b'a' + (i % 16) as u8])
+                .unwrap()
+                .to_owned()
+        }));
+        let block_16 = DataBlock::from_array(Arc::new(vals_16) as Arc<dyn Array>);
+        assert!(
+            dictionary_encode_with_mode(
+                &block_16,
+                1_000,
+                583,
+                usize::MAX,
+                VariableIndexEstimate::BitPacked,
+            )
+            .is_none()
+        );
+        let (_, dict_16) = dictionary_encode_with_mode(
+            &block_16,
+            1_000,
+            584,
+            usize::MAX,
+            VariableIndexEstimate::BitPacked,
+        )
+        .expect("exact 16-entry 4-bit budget must succeed");
+        assert_eq!(dict_16.num_values(), 16);
+
+        // 17 distinct 1-byte strings in 1,000 rows (crosses 16 -> 17 bit-width step):
+        // 5 bits/index -> 625 index bytes + 17 dict bytes + 18 * 4 offset bytes = 714 bytes.
+        let vals_17 = StringArray::from_iter_values((0..1_000usize).map(|i| {
+            std::str::from_utf8(&[b'a' + (i % 17) as u8])
+                .unwrap()
+                .to_owned()
+        }));
+        let block_17 = DataBlock::from_array(Arc::new(vals_17) as Arc<dyn Array>);
+        assert!(
+            dictionary_encode_with_mode(
+                &block_17,
+                1_000,
+                713,
+                usize::MAX,
+                VariableIndexEstimate::BitPacked,
+            )
+            .is_none()
+        );
+        let (_, dict_17) = dictionary_encode_with_mode(
+            &block_17,
+            1_000,
+            714,
+            usize::MAX,
+            VariableIndexEstimate::BitPacked,
+        )
+        .expect("exact 17-entry 5-bit budget must succeed");
+        assert_eq!(dict_17.num_values(), 17);
+
+        // 257 distinct 2-byte strings in 2,000 rows (crosses 256 -> 257 bit-width step):
+        // 9 bits/index -> 2250 index bytes + 514 dict bytes + 258 * 4 offset bytes = 3796 bytes.
+        let vals_257 = StringArray::from_iter_values((0..2_000usize).map(|i| {
+            let v = i % 257;
+            let b0 = b'a' + (v / 26) as u8;
+            let b1 = b'a' + (v % 26) as u8;
+            String::from_utf8(vec![b0, b1]).unwrap()
+        }));
+        let block_257 = DataBlock::from_array(Arc::new(vals_257) as Arc<dyn Array>);
+        assert!(
+            dictionary_encode_with_mode(
+                &block_257,
+                1_000,
+                3_795,
+                usize::MAX,
+                VariableIndexEstimate::BitPacked,
+            )
+            .is_none()
+        );
+        let (_, dict_257) = dictionary_encode_with_mode(
+            &block_257,
+            1_000,
+            3_796,
+            usize::MAX,
+            VariableIndexEstimate::BitPacked,
+        )
+        .expect("exact 257-entry 9-bit budget must succeed");
+        assert_eq!(dict_257.num_values(), 257);
+
+        // High-cardinality unique short strings still abort under the default 0.8x budget.
+        let unique = StringArray::from_iter_values((0..1_000usize).map(|i| format!("{i:03}")));
+        let unique_block = DataBlock::from_array(Arc::new(unique) as Arc<dyn Array>);
+        let default_budget = (unique_block.data_size() as f64 * 0.8) as usize;
+        assert!(
+            dictionary_encode_with_mode(
+                &unique_block,
+                1_000,
+                default_budget,
+                usize::MAX,
+                VariableIndexEstimate::BitPacked,
+            )
+            .is_none()
+        );
     }
 }

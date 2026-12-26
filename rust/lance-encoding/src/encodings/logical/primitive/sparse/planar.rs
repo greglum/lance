@@ -946,6 +946,7 @@ pub(in crate::encodings::logical::primitive) fn encode(
             data,
             &ctx.field,
             DictionaryEncodingPolicy::Planar,
+            super::super::dict::VariableIndexEstimate::Raw32,
             positions.len(),
             &mut None,
         )?

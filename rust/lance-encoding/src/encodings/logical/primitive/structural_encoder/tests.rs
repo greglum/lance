@@ -42,7 +42,7 @@ use crate::encoder::{
     ColumnIndexSequence, EncodedPage, EncodingOptions, FieldEncoder, MIN_PAGE_BUFFER_ALIGNMENT,
     OutOfLineBuffers,
 };
-use crate::encodings::logical::primitive::dict::dictionary_encode;
+use crate::encodings::logical::primitive::dict::{VariableIndexEstimate, dictionary_encode};
 use crate::encodings::logical::primitive::fullzip::PerValueCompressor;
 use crate::encodings::logical::primitive::miniblock::{
     MiniBlockChunk, MiniBlockCompressed, MiniBlockCompressor,
@@ -1264,6 +1264,7 @@ fn test_planar_vector_dictionary_rejects_unhelpful_candidates(
             &DataBlock::from_array(array),
             &field,
             DictionaryEncodingPolicy::Planar,
+            VariableIndexEstimate::Raw32,
             rows as u64,
             &mut None,
         )
@@ -1639,6 +1640,7 @@ fn bounded_dictionary_rechecks_interleaved_values_with_original_limits() {
         &data,
         &field,
         DictionaryEncodingPolicy::BoundedU32,
+        VariableIndexEstimate::Raw32,
         rows,
         &mut permit,
     )
@@ -1670,6 +1672,7 @@ fn bounded_dictionary_rechecks_interleaved_values_with_original_limits() {
             &data,
             &field,
             DictionaryEncodingPolicy::BoundedU32,
+            VariableIndexEstimate::Raw32,
             rows,
             &mut permit
         )

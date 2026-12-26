@@ -14,6 +14,7 @@ use lance_encoding::{
         try_raw_fixed_size_list_miniblock, try_raw_fixed_width_miniblock, try_raw_per_value,
         try_uncompressed_fixed_width_miniblock, try_variable_packed_struct_per_value,
         try_variable_width_miniblock, try_variable_width_per_value,
+        variable_dict_uses_bitpacked_indices,
     },
     compression_config::{CompressionFieldParams, CompressionParams},
     data::DataBlock,
@@ -94,6 +95,10 @@ impl Strategy {
 impl CompressionStrategy for Strategy {
     fn allows_dictionary(&self) -> bool {
         !self.bounded
+    }
+
+    fn uses_bitpacked_variable_dict_indices(&self, field: &Field) -> bool {
+        !self.bounded && variable_dict_uses_bitpacked_indices(&self.field_params(field))
     }
 
     fn minichunk_size(&self, field: &Field) -> Result<Option<u64>> {

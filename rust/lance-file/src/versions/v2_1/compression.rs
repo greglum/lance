@@ -12,6 +12,7 @@ use lance_encoding::{
         try_fixed_u8_rle_miniblock, try_raw_block, try_raw_fixed_size_list_miniblock,
         try_raw_fixed_width_miniblock, try_raw_per_value, try_uncompressed_fixed_width_miniblock,
         try_variable_width_miniblock, try_variable_width_per_value,
+        variable_dict_uses_bitpacked_indices,
     },
     compression_config::{CompressionFieldParams, CompressionParams},
     constants::MINICHUNK_SIZE_META_KEY,
@@ -54,6 +55,10 @@ impl Strategy {
 }
 
 impl CompressionStrategy for Strategy {
+    fn uses_bitpacked_variable_dict_indices(&self, field: &Field) -> bool {
+        variable_dict_uses_bitpacked_indices(&self.field_params(field))
+    }
+
     fn minichunk_size(&self, field: &Field) -> Result<Option<u64>> {
         let Some(size) = self
             .params

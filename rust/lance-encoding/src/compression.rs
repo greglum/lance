@@ -238,6 +238,24 @@ pub trait CompressionStrategy: Send + Sync + std::fmt::Debug {
     fn allows_fixed_packed_struct_full_zip(&self) -> bool {
         false
     }
+
+    /// Whether this strategy bit-packs or RLE-compresses dictionary indices for a
+    /// 32-bit offset variable-width field while storing non-dictionary offsets raw
+    /// at 4 bytes per value.
+    fn uses_bitpacked_variable_dict_indices(&self, _field: &Field) -> bool {
+        false
+    }
+}
+
+/// Returns `true` when `params` lets a 2.1/2.2 writer bit-pack or RLE-compress
+/// dictionary indices while keeping non-dictionary 32-bit variable-width offsets
+/// uncompressed at 4 bytes per value.
+///
+/// Explicit codecs (`none`, `zstd`, `lz4`, `fsst`, etc.) either write flat 32-bit
+/// indices (`none`, or BSS on 32-bit indices) or compress the non-dictionary offsets,
+/// so they retain the conservative 4-byte index estimate.
+pub fn variable_dict_uses_bitpacked_indices(params: &CompressionFieldParams) -> bool {
+    cfg!(feature = "bitpacking") && params.compression.is_none()
 }
 
 pub(crate) fn compress_required_block(
