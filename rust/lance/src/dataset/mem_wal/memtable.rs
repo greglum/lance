@@ -25,7 +25,7 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use super::index::IndexStore;
-use super::scanner::exec::compute_pk_hash;
+use super::scanner::exec::PkHashBatch;
 use super::util::{WatchableOnceCell, WatchableOnceCellReader};
 use super::wal::WalFlushFailure;
 use super::wal::WalFlushResult;
@@ -694,9 +694,9 @@ impl MemTable {
         }
 
         let bloom = &mut self.pk_bloom_filter;
+        let pk_hasher = PkHashBatch::new(batch, &pk_indices);
         for row_idx in 0..batch.num_rows() {
-            let hash = compute_pk_hash(batch, &pk_indices, row_idx);
-            bloom.insert_hash(hash);
+            bloom.insert_hash(pk_hasher.hash_row(row_idx));
         }
 
         // Per column, not per row: the loop above is what costs something here.
@@ -815,7 +815,7 @@ impl MemTable {
     /// Uses bloom filter for fast negative lookups.
     /// Returns true if the key might exist, false if definitely not present.
     ///
-    /// `pk_hash` must be computed with `compute_pk_hash` or
+    /// `pk_hash` must be computed with `PkHashBatch` or
     /// `compute_pk_hash_from_scalars` using schema-typed primary key values.
     pub fn might_contain_pk(&self, pk_hash: u64) -> bool {
         self.pk_bloom_filter.check_hash(pk_hash)
