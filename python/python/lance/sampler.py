@@ -215,11 +215,24 @@ def _is_single_column_not_null_filter(
         return False
     if not isinstance(column, str):
         return False
-    if _matches_not_null_filter(_quoted(column), filt):
-        return True
-    return _is_unquoted_sql_identifier(
-        column, filt, dataset
-    ) and _matches_not_null_filter(column, filt)
+    quoted = _quoted(column)
+    if not (
+        _matches_not_null_filter(quoted, filt)
+        or (
+            _is_unquoted_sql_identifier(column, filt, dataset)
+            and _matches_not_null_filter(column, filt)
+        )
+    ):
+        return False
+    raw_schema = getattr(getattr(dataset, "_ds", None), "schema", None)
+    if raw_schema is None:
+        return False
+    # Planner projection resolves literal backtick names before stripping quotes.
+    quoted_lower = quoted.encode().lower()
+    return not any(
+        name.encode().lower() == quoted_lower
+        for name in getattr(raw_schema, "names", ())
+    )
 
 
 def _drop_null_batches(
@@ -566,47 +579,6 @@ def _has_saved_row_selection(dataset: lance.LanceDataset) -> bool:
     )
 
 
-def _unwrap_expr_filter(filt: Any) -> Any:
-    """Extract the expression filter from saved ScannerBuilder dict wrappers."""
-    seen: set[int] = set()
-    while isinstance(filt, dict):
-        if id(filt) in seen:
-            return None
-        seen.add(id(filt))
-        if "expr_filter" in filt or "search_filter" in filt:
-            filt = filt.get("expr_filter")
-        elif "filter" in filt:
-            filt = filt.get("filter")
-        else:
-            return None
-    return filt
-
-
-def _combine_filters(saved_filter: Any, scan_filter: Any) -> Any:
-    """Combine a saved filter with an explicit scan filter without replacing it."""
-    if scan_filter is None:
-        return None
-    saved_expr = _unwrap_expr_filter(saved_filter)
-    if saved_expr is None:
-        return scan_filter
-    if isinstance(scan_filter, dict) and (
-        "expr_filter" in scan_filter or "search_filter" in scan_filter
-    ):
-        if scan_filter.get("expr_filter") is None:
-            return scan_filter
-        return {
-            **scan_filter,
-            "expr_filter": _combine_filters(saved_expr, scan_filter["expr_filter"]),
-        }
-    if isinstance(scan_filter, str) and isinstance(saved_expr, str):
-        # A trailing ";" is valid SQL on its own, but not inside brackets.
-        lhs, rhs = (sql.rstrip("; \t\r\n") for sql in (saved_expr, scan_filter))
-        return f"({lhs}\n) AND ({rhs}\n)"
-    if isinstance(scan_filter, pc.Expression) and isinstance(saved_expr, pc.Expression):
-        return saved_expr & scan_filter
-    return scan_filter
-
-
 def maybe_sample(
     dataset: Union[str, Path, lance.LanceDataset],
     n: int,
@@ -710,15 +682,10 @@ def maybe_sample(
             # the scan so candidates are selected and aliased aggregate schemas
             # are matched by DataFusion rather than dropped after scanning.
             drop_null_in_memory = False
-        scan_filter = (
-            None
-            if drop_null_in_memory
-            else _combine_filters(defaults.get("filter"), filt)
-        )
         batches = dataset.to_batches(
             columns=columns,
             batch_size=batch_size,
-            filter=scan_filter,
+            filter=None if drop_null_in_memory else filt,
             **({} if with_row_id is None else {"with_row_id": with_row_id}),
         )
         if drop_null_in_memory:
